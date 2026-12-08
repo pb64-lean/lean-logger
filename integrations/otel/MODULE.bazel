@@ -1,21 +1,81 @@
-"""Optional source-workspace integration; core lean-logger remains independent."""
+"""Optional OpenTelemetry integration for the enclosing lean-logger checkout."""
+
 module(name = "lean_logger_otel_integration", version = "0.1.0")
+
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(module_name = "rules_lean", path = "../../../rules_lean")
+archive_override(
+    module_name = "rules_lean",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
+    urls = [
+        "https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz",
+    ],
+)
+
 bazel_dep(name = "lean-logger", version = "0.1.0")
 local_path_override(module_name = "lean-logger", path = "../..")
+
 bazel_dep(name = "otel-lean", version = "0.1.0")
-local_path_override(module_name = "otel-lean", path = "../../../otel-lean")
-bazel_dep(name = "rules_lean_grpc", version = "0.1.0")
-local_path_override(module_name = "rules_lean_grpc", path = "../../../grpc-lean")
+archive_override(
+    module_name = "otel-lean",
+    integrity = "sha256-HjeTOW3r9lJKNH8B2joseN1M8nikanNpgr+Br8/Guic=",
+    strip_prefix = "otel-lean-de0a943f81e7c2be911dea226c66d72a75858711",
+    urls = [
+        "https://github.com/pb64-lean/otel-lean/archive/de0a943f81e7c2be911dea226c66d72a75858711.tar.gz",
+    ],
+)
+
+# Bzlmod applies overrides from the root module, so pin otel-lean's gRPC dependencies here.
+bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
+archive_override(
+    module_name = "rules_lean_grpc",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8",
+    urls = [
+        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+    ],
+)
+
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
-local_path_override(module_name = "http2-lean", path = "../../../http2-lean")
+archive_override(
+    module_name = "http2-lean",
+    integrity = "sha256-Sh8jZRaxo6kEaW9sDrPeB/BxSk0BVpQByHqXVdgLb7M=",
+    strip_prefix = "http2-lean-831cb714aaf404790294807831a8224f12087daf",
+    urls = [
+        "https://github.com/pb64-lean/http2-lean/archive/831cb714aaf404790294807831a8224f12087daf.tar.gz",
+    ],
+)
+
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
-local_path_override(module_name = "tls13-lean", path = "../../../tls13-lean")
-bazel_dep(name = "grpc_lean_protobuf", version = "0.1.0")
-local_path_override(module_name = "grpc_lean_protobuf", path = "../../../grpc-lean/third_party/Lean-zh/protobuf")
-bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.1.0")
-local_path_override(module_name = "grpc_lean_protobuf_binary", path = "../../../grpc-lean/third_party/Lean-zh/binary")
+archive_override(
+    module_name = "tls13-lean",
+    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
+    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
+    urls = [
+        "https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz",
+    ],
+)
+
+bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
+archive_override(
+    module_name = "grpc_lean_protobuf",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/protobuf",
+    urls = [
+        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+    ],
+)
+
+bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
+archive_override(
+    module_name = "grpc_lean_protobuf_binary",
+    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
+    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/binary",
+    urls = [
+        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+    ],
+)
+
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
