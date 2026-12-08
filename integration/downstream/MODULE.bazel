@@ -15,29 +15,24 @@ local_path_override(
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
-    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
     urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
+        "https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz",
     ],
 )
 
-lean = use_extension(
-    "@rules_lean//lean:extensions.bzl",
-    "lean",
-    dev_dependency = True,
-)
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    # Exercise dependency-mode registration with the library's supported Lean
-    # revision; the rules archive may still carry an older compiler pin.
-    nix_file = "@lean-logger//third_party/lean:nixpkgs.nix",
-    nix_file_deps = ["@lean-logger//third_party/lean:nixpkgs.json"],
+    nix_file = "@rules_lean//nix:toolchain.nix",
+    nix_file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
 
-register_toolchains(
-    "@lean4_toolchain//:all",
-    dev_dependency = True,
-)
+register_toolchains("@lean4_toolchain//:all")

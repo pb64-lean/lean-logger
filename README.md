@@ -211,12 +211,10 @@ builds reproducible. Dependency metadata changes must refresh the lockfile
 explicitly with `bazel mod graph --lockfile_mode=update` before ordinary locked
 builds resume.
 
-Both `lean-toolchain` and Bazel select the released Lean 4.31.0 at commit
-`68218e876d2a38b1985b8590fff244a83c321783`. The downstream fixture registers
-that same compiler explicitly from the library's `third_party/lean` pin.
-Other Lean versions are not part of the current compatibility claim. Lake
-supplies the editor project model and a compatibility build using the toolchain
-selected by `lean-toolchain`:
+The supported compiler is Lean 4.35.0. Both the root Bazel module and the
+downstream fixture register the Nix toolchain from the pinned `rules_lean`
+archive at `@rules_lean//nix:toolchain.nix`. Lake uses the same release
+through `lean-toolchain` for editor support and compatibility builds.
 
 ```sh
 lake build

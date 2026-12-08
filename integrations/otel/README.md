@@ -1,8 +1,9 @@
 # Optional OpenTelemetry integration
 
 This Bazel module provides `Loggers.OpenTelemetry` as an optional adapter for
-structured logging. It builds against sibling source checkouts. From any
-directory run:
+structured logging. It uses sibling source checkouts and the Lean 4.35.0
+toolchain from `rules_lean`. Verification on this compiler is pending the
+`otel-lean` upgrade. To run the integration test from any directory, use
 
 ```sh
 bash path/to/lean-logger/integrations/otel/test.sh

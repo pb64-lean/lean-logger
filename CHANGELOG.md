@@ -29,3 +29,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Deterministic clocks, captures, and promise-based concurrency gates for
   application tests.
 - Dependency-mode integration coverage for the public Bazel module surface.
+
+### Changed
+
+- Upgraded the supported Lean compiler to 4.35.0. Bazel builds now use the
+  shared Nix toolchain from `rules_lean`.
+- UTC date patterns support the Lean 4.35 day-period fields (`b` and `B`)
+  and generic time-zone name (`v`). Week-based fields retain their ISO
+  calendar boundaries.

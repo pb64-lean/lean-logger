@@ -20,6 +20,8 @@ def Layout.toEncoder (layout : Layout) : Encoder :=
 def Layout.withNewline (layout : Layout) : Layout :=
   fun event => layout event ++ "\n"
 
+-- Logging patterns use ISO week boundaries for Y, w, and W, even when the
+-- format's locale uses a different first weekday or first week of the year.
 private def formatPlainDateTime
     (date : PlainDateTime)
     (format : GenericFormat .any) : String :=
@@ -29,27 +31,27 @@ private def formatPlainDateTime
     | .u _ => some date.year
     | .Y _ => some date.weekYear
     | .D _ => some (Sigma.mk date.year.isLeap date.dayOfYear)
-    | .Qorq _ => some date.quarter
+    | .Q _ | .q _ => some date.quarter
     | .w _ => some date.weekOfYear
-    | .W _ => some date.alignedWeekOfMonth
-    | .MorL _ => some date.month
+    | .W _ => some date.weekOfMonth
+    | .M _ | .L _ => some date.month
     | .d _ => some date.day
-    | .E _ => some date.weekday
-    | .eorc _ => some date.weekday
-    | .F _ => some date.weekOfMonth
+    | .E _ | .e _ | .c _ => some date.weekday
+    | .F _ => some date.alignedWeekOfMonth
     | .H _ => some date.hour
     | .k _ => some date.hour.shiftTo1BasedHour
     | .m _ => some date.minute
     | .n _ => some date.nanosecond
     | .s _ => some date.time.second
     | .a _ => some (HourMarker.ofOrdinal date.hour)
+    | .b _ => some (classifyDayPeriod date.hour date.minute date.time.second)
+    | .B _ => some (classifyExtendedDayPeriod date.hour date.minute date.time.second)
     | .h _ => some date.hour.toRelative
     | .K _ => some (date.hour.emod 12 (by decide))
     | .S _ => some date.nanosecond
     | .A _ => some date.time.toMilliseconds
     | .N _ => some date.time.toNanoseconds
-    | .V => some "UTC"
-    | .z _ => some "UTC"
+    | .V _ | .z _ | .v _ => some "UTC"
     | .O _ => some Std.Time.TimeZone.Offset.zero
     | .X _ => some Std.Time.TimeZone.Offset.zero
     | .x _ => some Std.Time.TimeZone.Offset.zero

@@ -1177,8 +1177,8 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "7UKvpXNwEkQm7rCDj+dn1qidNnYKF4A5ONZ2CfbrHWM=",
-        "usagesDigest": "G9zXTEqkgmtNirKYA8Ql+dtYyIwyAjtYH8ldpRg3MQU=",
+        "bzlTransitiveDigest": "wBGvgrtpyQNQj/b0vK6QfL6t2D8rHEpWAlVk7wgQ9h0=",
+        "usagesDigest": "c0KkE1io/BuMcRn2m/i1qO2PfQDWI4kdPH28NHpNe+c=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1186,9 +1186,11 @@
           "lean4_toolchain": {
             "repoRuleId": "@@rules_lean+//lean:repositories.bzl%lean_nix_toolchain_repository",
             "attributes": {
-              "nix_file": "@@lean-logger+//third_party/lean:nixpkgs.nix",
+              "nix_file": "@@rules_lean+//nix:toolchain.nix",
               "nix_file_deps": [
-                "@@lean-logger+//third_party/lean:nixpkgs.json"
+                "@@rules_lean+//nix:default.nix",
+                "@@rules_lean+//nix:lean-overlay.nix",
+                "@@rules_lean+//nix:sources.json"
               ],
               "attr": "lean4_upstream_std"
             }
@@ -1197,8 +1199,8 @@
         "recordedRepoMappingEntries": [
           [
             "",
-            "lean-logger",
-            "lean-logger+"
+            "rules_lean",
+            "rules_lean+"
           ]
         ]
       }

@@ -178,6 +178,14 @@ private def testCompiledPatterns : IO Unit := do
   expectEq (literalLayout event) "literal %" "inferred literal pattern"
   let utcLayout : Layout := pattern% "%d{uuuu-MM-dd'T'HH:mm:ssX}"
   expectEq (utcLayout event) "1970-01-01T00:00:00Z" "UTC date pattern"
+  let monday := date("1970-01-05").toTimestampWithZone Std.Time.TimeZone.UTC
+  let calendarLayout : Layout := pattern% "%d{Q q MMM LLL EEE eee ccc W F b B VV v}"
+  expectEq (calendarLayout { event with timestamp := monday })
+    "1 1 Jan Jan Mon Mon Mon 2 1 midnight midnight UTC UTC" "UTC calendar fields"
+  let sunday := date("1971-01-03").toTimestampWithZone Std.Time.TimeZone.UTC
+  let weekLayout : Layout := pattern% "%d{e W YYYY w}"
+  expectEq (weekLayout { event with timestamp := sunday })
+    "1 1 1970 53" "localized weekday and ISO week boundaries"
   let quotedBrace : Layout := pattern% "%d{HH'}'mm}"
   expectEq (quotedBrace event) "00}00" "quoted date brace"
   let escapedBrace : Layout := pattern% "%d{HH\\}mm}"
