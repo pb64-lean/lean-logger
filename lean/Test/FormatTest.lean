@@ -6,10 +6,10 @@ open Loggers Loggers.Format
 namespace Test.Format
 
 /--
-error:
+error: invalid {...} notation, constructor for `CompiledPattern` is marked as private
 -/
-#guard_msgs (error, substring := true) in
-#check fun (compiled : CompiledPattern) => { compiled with parts := #[] }
+#guard_msgs in
+example (compiled : CompiledPattern) : CompiledPattern := { compiled with parts := #[] }
 
 private def AppContext : List String := ["requestId", "quoted"]
 private def AppFields : List String := ["outcome", "count"]

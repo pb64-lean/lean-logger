@@ -85,7 +85,8 @@ structure LogConfig where
   now : IO Std.Time.Timestamp := Std.Time.Timestamp.now
   services : RuntimeServices := {}
 
-/-- A fully validated configuration; starting it may acquire resources. -/
+/-- Compiled level rules and validated appender names. Startup checks decorator
+options before acquiring resources. -/
 structure CompiledConfig where
   private mk ::
   private levels : CompiledLevels
@@ -126,7 +127,7 @@ private def validateAppenderNames
           visit rest (seen.insert appender.name)
   visit appenders.toList {}
 
-/-- Validate a logging configuration without performing any effects. -/
+/-- Validate logger prefixes and appender names without performing any effects. -/
 def LogConfig.compile (config : LogConfig) : Except ConfigError CompiledConfig := do
   let levels ← compileLevels config.root config.overrides
   validateAppenderNames config.appenders

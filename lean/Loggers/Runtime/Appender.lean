@@ -97,6 +97,7 @@ structure StartedAppender where
   quiesce : IO Unit := pure ()
   close : IO Unit := pure ()
   private closeAfterImpl? : Option (Array LogEvent → IO Unit) := none
+  private terminalAppend? : Option (LogEvent → IO Unit) := none
 
 /-- Install an owner-only terminal-batch close implementation.
 
@@ -125,6 +126,11 @@ def StartedAppender.tryCloseAfter
       pure true
   | none => pure false
 
+/-- Append one owner-only record without ordinary filters during sequential
+shutdown. Use only when `tryCloseAfter` returns `false`, before calling `close`. -/
+def StartedAppender.appendTerminal (appender : StartedAppender) : LogEvent → IO Unit :=
+  appender.terminalAppend?.getD appender.append
+
 /-- Deliver owner-supplied final records and close through one lifecycle operation.
 
 The default is a best-effort sequential fallback. Lifecycle-aware decorators
@@ -139,7 +145,7 @@ def StartedAppender.closeAfter
       let mut appendFailure? : Option IO.Error := none
       for event in finalEvents do
         try
-          appender.append event
+          appender.appendTerminal event
         catch error =>
           if appendFailure?.isNone then
             appendFailure? := some error
@@ -210,12 +216,14 @@ concurrency-safe. An append racing with an unsynchronized direct close may
 finish filtering after the child has fenced admission. -/
 def StartedAppender.withFilters
     (appender : StartedAppender)
-    (filters : Array Filter) : StartedAppender := {
-  appender with
-  append := fun event => do
-    if ← filtersAccept filters event then
-      appender.append event
-}
+    (filters : Array Filter) : StartedAppender :=
+  if filters.isEmpty then appender else
+    { appender with
+      -- Keep the original write across nested filters without capturing close.
+      terminalAppend? := some appender.appendTerminal
+      append := fun event => do
+        if ← filtersAccept filters event then
+          appender.append event }
 
 /-- A declaration that acquires a complete started appender.
 
@@ -226,13 +234,22 @@ structure AppenderSpec where
   name : String
   private startImpl : RuntimeServices → IO StartedAppender
   private filters : Array Filter := #[]
+  /-- First invalid decorator setting, checked before any sink is acquired. -/
+  validationError? : Option String := none
 
 /-- Construct a serialized appender from application-defined synchronous operations. -/
 def AppenderSpec.custom
     (name : String)
     (acquire : RuntimeServices → IO AppenderTarget) : AppenderSpec :=
-  ⟨name, fun services => do
-    StartedAppender.serialized name (← acquire services), #[]⟩
+  { name, startImpl := fun services => do
+      StartedAppender.serialized name (← acquire services) }
+
+/-- Retain a decorator's configuration check through subsequent transformations. -/
+def AppenderSpec.withValidation [ToString ε]
+    (spec : AppenderSpec) (result : Except ε Unit) : AppenderSpec :=
+  match spec.validationError?, result with
+  | none, .error error => { spec with validationError? := some (toString error) }
+  | _, _ => spec
 
 /-- Guard an appender with an ordered filter chain. -/
 def AppenderSpec.withFilters (spec : AppenderSpec) (filters : Array Filter) : AppenderSpec :=
@@ -249,7 +266,7 @@ construction error is rethrown. A secondary close failure is only diagnostic. -/
 def AppenderSpec.mapStarted
     (spec : AppenderSpec)
     (transform : RuntimeServices → StartedAppender → IO StartedAppender) : AppenderSpec :=
-  ⟨spec.name, (fun services => do
+  { spec with startImpl := fun services => do
     let child ← spec.startImpl services
     try
       let decorated ← transform services child
@@ -264,7 +281,7 @@ def AppenderSpec.mapStarted
           message := toString closeError
         }
       throw error
-  ), spec.filters⟩
+  }
 
 /-- Alias emphasizing that a started transformation installs a decorator. -/
 abbrev AppenderSpec.decorate := AppenderSpec.mapStarted
@@ -273,6 +290,8 @@ abbrev AppenderSpec.decorate := AppenderSpec.mapStarted
 def AppenderSpec.start
     (spec : AppenderSpec)
     (services : RuntimeServices) : IO StartedAppender := do
+  if let some message := spec.validationError? then
+    throw (IO.userError message)
   let services ← services.activate
   let appender ← spec.startImpl services
   pure (appender.withFilters spec.filters)

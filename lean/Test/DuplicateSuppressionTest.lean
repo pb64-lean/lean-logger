@@ -32,12 +32,11 @@ private partial def waitUntil (condition : IO Bool) : IO Unit := do
     waitUntil condition
 
 private def expectError (action : IO Unit) (fragment : String) (label : String) : IO Unit := do
-  try
-    action
-    fail s!"{label}: expected failure"
-  catch error =>
-    expect ((toString error).contains fragment)
-      s!"{label}: unexpected error: {error}"
+  match ← action.toBaseIO with
+  | .ok () => fail s!"{label}: expected failure"
+  | .error error =>
+      expect ((toString error).contains fragment)
+        s!"{label}: unexpected error: {error}"
 
 private def timestampAt (nanoseconds : Nat) : Timestamp :=
   Timestamp.ofNanosecondsSinceUnixEpoch (.ofNat nanoseconds)
@@ -519,6 +518,41 @@ private def testAppenderDecoration : IO Unit := do
   expectPhase captured[2]! "closed" "decorator final summary"
   expectSuppressedCount captured[2]! 1 "decorator final count"
 
+private def testFilteredChildClose : IO Unit := do
+  let capture ← Capture.new
+  let child : StartedAppender := { name := "filtered", append := capture.append }
+  let suppressor ← DuplicateSuppressor.start (child.withFilters #[.constant .deny])
+  suppressor.append (event "first")
+  suppressor.append (event "denied")
+  suppressor.close
+  expectEq (← messages capture) #["duplicate event suppression summary"]
+    "a child filter dropped the owner close summary"
+
+private def testFilteredChildSummaryFailure : IO Unit := do
+  let diagnostics ← IO.mkRef ([] : List Diagnostic)
+  let closeCalls ← IO.mkRef 0
+  let failure := IO.userError "final summary failed"
+  let child : StartedAppender := {
+    name := "filtered"
+    append := fun logged => do
+      if field? logged "suppressionPhase" == some (.str "closed") then throw failure
+    close := closeCalls.modify (· + 1)
+  }
+  let suppressor ← DuplicateSuppressor.start (child.withFilters #[.constant .neutral]) {
+    diagnostic := fun diagnostic => diagnostics.modify (diagnostic :: ·)
+  }
+  suppressor.append (event "first")
+  suppressor.append (event "denied")
+  suppressor.close
+  let stats ← suppressor.stats
+  expectEq stats.phase .closed "summary failure shutdown"
+  expectEq stats.childFailures 1 "summary append failure count"
+  expectEq stats.closeFailures 0 "summary close failure count"
+  expectEq (← closeCalls.get) 1 "child close after summary failure"
+  expectEq (← diagnostics.get)
+    [{ component := child.name, operation := .append, message := toString failure }]
+    "summary append diagnostic"
+
 def runAll : IO Unit := do
   testValidation
   testStableKeySelection
@@ -534,6 +568,8 @@ def runAll : IO Unit := do
   testCloseWaitsForInFlightDelivery
   testCloseSummaryFencesFullAsyncChild
   testAppenderDecoration
+  testFilteredChildClose
+  testFilteredChildSummaryFailure
 
 end Test.DuplicateSuppression
 

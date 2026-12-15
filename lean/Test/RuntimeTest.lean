@@ -1,5 +1,5 @@
 import Init.System.Promise
-import Loggers.Runtime.Lifecycle
+import Loggers.Runtime
 
 open Loggers
 open Loggers.Runtime
@@ -7,10 +7,10 @@ open Loggers.Runtime
 namespace Test.Runtime
 
 /--
-error:
+error: invalid {...} notation, constructor for `CompiledConfig` is marked as private
 -/
-#guard_msgs (error, substring := true) in
-#check fun (compiled : CompiledConfig) => { compiled with appenders := #[] }
+#guard_msgs in
+example (compiled : CompiledConfig) : CompiledConfig := { compiled with appenders := #[] }
 
 private def fail (message : String) : IO α :=
   throw (IO.userError message)
@@ -23,12 +23,11 @@ private def expectEq [BEq α] [Repr α] (actual expected : α) (label : String) 
     fail s!"{label}: expected {repr expected}, got {repr actual}"
 
 private def expectError (action : IO Unit) (fragment : String) (label : String) : IO Unit := do
-  try
-    action
-    fail s!"{label}: expected failure"
-  catch error =>
-    expect ((toString error).contains fragment)
-      s!"{label}: unexpected error: {error}"
+  match ← action.toBaseIO with
+  | .ok () => fail s!"{label}: expected failure"
+  | .error error =>
+      expect ((toString error).contains fragment)
+        s!"{label}: unexpected error: {error}"
 
 private def waitTask (task : Task (Except IO.Error α)) : IO α := do
   match ← IO.wait task with
@@ -94,6 +93,25 @@ private def testConfigurationValidation : IO Unit := do
   | .error (.duplicateAppenderName "duplicate") => pure ()
   | _ => fail "a duplicate appender name was accepted"
 
+private def testValidationBeforeAcquisition : IO Unit := do
+  let acquired ← IO.mkRef ([] : List String)
+  let sink (name : String) := AppenderSpec.custom name fun _ => do
+    acquired.modify (name :: ·)
+    pure { append := fun _ => pure () }
+  let invalidAsync := (sink "queue").async { capacity := 0 }
+  let invalidSuppression := (sink "dedup").suppressDuplicates { stableFields := ["bad key"] }
+  expectError (discard <| invalidAsync.start {}) "capacity must be positive" "invalid queue"
+  expectError (discard <| invalidSuppression.start {}) "invalid duplicate-suppression" "invalid key"
+  let diagnostics ← IO.mkRef (#[] : Array Diagnostic)
+  let config : Loggers.LogConfig := {
+    appenders := #[sink "first", invalidSuppression.async {} |>.withFilter (.constant .deny)]
+    services := { diagnostic := fun d => diagnostics.modify (·.push d) }
+  }
+  expectError (discard <| config.start) "invalid duplicate-suppression" "nested configuration"
+  expectEq (← acquired.get) [] "invalid options must fail before acquiring any sink"
+  expectEq ((← diagnostics.get).map fun d => (d.component, d.operation))
+    #[("dedup", .startup)] "invalid decorator startup diagnostic"
+
 private def recordingFilter
     (calls : IO.Ref (List String))
     (label : String)
@@ -127,6 +145,33 @@ private def testFilterOrderingAndShortCircuit : IO Unit := do
   expect (← filtersAccept #[Filter.constant .neutral] (event "neutral"))
     "an all-neutral chain must accept"
   appender.close
+
+private def testTerminalFilterBypass : IO Unit := do
+  let writes ← IO.mkRef (#[] : Array String)
+  let spec := (AppenderSpec.custom "filtered" fun _ => pure {
+    append := fun logged => writes.modify (·.push logged.message)
+    close := writes.modify (·.push "close")
+  }).withFilter (.constant .deny)
+  let child ← spec.start {}
+  let filtered := child.withFilters #[.constant .deny]
+  filtered.append (event "ordinary")
+  expect (!(← filtered.tryCloseAfter #[event "probe"])) "filters installed an atomic close hook"
+  expectEq (← writes.get) #[] "probing a sequential appender must have no effects"
+  filtered.closeAfter #[event "final"]
+  expectEq (← writes.get) #["final", "close"] "terminal records bypass every ordinary filter"
+  writes.set #[]
+
+  let raw : StartedAppender := {
+    name := "atomic"
+    append := fun _ => fail "unexpected fallback append"
+    close := fail "unexpected fallback close"
+  }
+  expect (!(← raw.tryCloseAfter #[event "probe"])) "unhandled batch must leave the child open"
+  let atomic := raw.withTerminalBatch fun batch =>
+    writes.modify (· ++ batch.map (·.message))
+  let guarded := atomic.withFilters #[.constant .deny]
+  expect (← guarded.tryCloseAfter #[event "batch"]) "filter lost the atomic close hook"
+  expectEq (← writes.get) #["batch"] "atomic terminal delivery"
 
 private def testAppenderFailureIsolation : IO Unit := do
   let diagnostics ← IO.mkRef ([] : List Diagnostic)
@@ -452,16 +497,16 @@ private def testBracketReportsCloseFailure : IO Unit := do
     append := fun _ => pure ()
     close := throw (IO.userError "close failure")
   }
-  try
-    Loggers.Runtime.run ({ appenders := #[spec] } : Loggers.LogConfig) (pure ())
-    fail "close failure was not returned"
-  catch error =>
-    expect ((toString error).contains "close failure") "wrong close error"
+  expectError
+    (Loggers.Runtime.run ({ appenders := #[spec] } : Loggers.LogConfig) (pure ()))
+    "close failure" "bracketed shutdown"
 
 def runAll : IO Unit := do
   testHierarchicalLevels
   testConfigurationValidation
+  testValidationBeforeAcquisition
   testFilterOrderingAndShortCircuit
+  testTerminalFilterBypass
   testAppenderFailureIsolation
   testRecursiveDiagnosticGuard
   testOverlappingDiagnosticGuard

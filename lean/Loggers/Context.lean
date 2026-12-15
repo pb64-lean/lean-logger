@@ -263,11 +263,13 @@ def mdc [Monad m]
     [HasKey row key valueType] : LoggerT row m valueType :=
   fun ctx => pure (HasKey.find key ctx.env)
 
-/-- Read the canonical structured view of a contextual binding. -/
+/-- Read the newest typed binding or fall back to a dynamic value.
+Only the selected binding is converted to a structured value. -/
 def mdc? [Monad m] (key : String) : LoggerT row m (Option LogValue) :=
   fun ctx =>
-    let value := (materializeCanonical ctx.pending ctx.dynamic).find? fun item => item.1 == key
-    pure (value.map (·.2))
+    match ctx.pending.lookup key with
+    | some value => pure (some value.get)
+    | none => pure (ctx.dynamic.lookup key)
 
 private def eraseEnv (key : String) : (row : Row) → Env row → Env (Row.eraseKey row key)
   | [], .unit => .unit

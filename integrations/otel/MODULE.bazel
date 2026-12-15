@@ -18,10 +18,10 @@ local_path_override(module_name = "lean-logger", path = "../..")
 bazel_dep(name = "otel-lean", version = "0.1.0")
 archive_override(
     module_name = "otel-lean",
-    integrity = "sha256-HjeTOW3r9lJKNH8B2joseN1M8nikanNpgr+Br8/Guic=",
-    strip_prefix = "otel-lean-de0a943f81e7c2be911dea226c66d72a75858711",
+    integrity = "sha256-9u1J0BOFDedJSmiXrctiM40Y9JiiXFWDZfKSiP2sYhg=",
+    strip_prefix = "otel-lean-6cf7ac9cdd3c5ddcbb498390442071ba336b6ccb",
     urls = [
-        "https://github.com/pb64-lean/otel-lean/archive/de0a943f81e7c2be911dea226c66d72a75858711.tar.gz",
+        "https://github.com/pb64-lean/otel-lean/archive/6cf7ac9cdd3c5ddcbb498390442071ba336b6ccb.tar.gz",
     ],
 )
 
@@ -29,50 +29,50 @@ archive_override(
 bazel_dep(name = "rules_lean_grpc", version = "0.2.0")
 archive_override(
     module_name = "rules_lean_grpc",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8",
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz",
     ],
 )
 
 bazel_dep(name = "http2-lean", version = "0.1.0", repo_name = "http2_lean")
 archive_override(
     module_name = "http2-lean",
-    integrity = "sha256-Sh8jZRaxo6kEaW9sDrPeB/BxSk0BVpQByHqXVdgLb7M=",
-    strip_prefix = "http2-lean-831cb714aaf404790294807831a8224f12087daf",
+    integrity = "sha256-/ozIaHDBxJKkpwvvI9ZGVo3sbe9ENqWcAlA7ESHKjDg=",
+    strip_prefix = "http2-lean-40ece1a9ab9e2ec38e7f459b2d7e68788f6231d0",
     urls = [
-        "https://github.com/pb64-lean/http2-lean/archive/831cb714aaf404790294807831a8224f12087daf.tar.gz",
+        "https://github.com/pb64-lean/http2-lean/archive/40ece1a9ab9e2ec38e7f459b2d7e68788f6231d0.tar.gz",
     ],
 )
 
 bazel_dep(name = "tls13-lean", version = "0.1.0", repo_name = "tls13_lean")
 archive_override(
     module_name = "tls13-lean",
-    integrity = "sha256-nDcnQ6pBtxPVM3OBnR0D76YA1uIoQozdz+IuwItGXzk=",
-    strip_prefix = "tls13-lean-0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0",
+    integrity = "sha256-zU7ZdcRKnd26J44qRSjyOKH4x+ksB2beKKK/hxHmDZg=",
+    strip_prefix = "tls13-lean-54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55",
     urls = [
-        "https://github.com/pb64-lean/tls13-lean/archive/0afdbe38f53e5ad3c8906aaf59eb9ff47e1337c0.tar.gz",
+        "https://github.com/pb64-lean/tls13-lean/archive/54dc3e80ea8b26ccafc7cfdb2f4f293f95299c55.tar.gz",
     ],
 )
 
 bazel_dep(name = "grpc_lean_protobuf", version = "0.2.0")
 archive_override(
     module_name = "grpc_lean_protobuf",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/protobuf",
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762/third_party/Lean-zh/protobuf",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz",
     ],
 )
 
 bazel_dep(name = "grpc_lean_protobuf_binary", version = "0.2.0")
 archive_override(
     module_name = "grpc_lean_protobuf_binary",
-    integrity = "sha256-nGIT1r8OnclqzSu9a5Yn0+g43SE1JQ/U6DQWd7bV1gk=",
-    strip_prefix = "grpc-lean-b1389a965a82338afa5ac8d5501de11e510acdc8/third_party/Lean-zh/binary",
+    integrity = "sha256-X0wd235xDl9KHc4weHfzb026OxA/DxbfOxVtSszB2CQ=",
+    strip_prefix = "grpc-lean-51823139f3e406dfcfde3b05b8684fd18d3f7762/third_party/Lean-zh/binary",
     urls = [
-        "https://github.com/pb64-lean/grpc-lean/archive/b1389a965a82338afa5ac8d5501de11e510acdc8.tar.gz",
+        "https://github.com/pb64-lean/grpc-lean/archive/51823139f3e406dfcfde3b05b8684fd18d3f7762.tar.gz",
     ],
 )
 

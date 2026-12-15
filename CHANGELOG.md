@@ -29,6 +29,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Deterministic clocks, captures, and promise-based concurrency gates for
   application tests.
 - Dependency-mode integration coverage for the public Bazel module surface.
+- An optional OpenTelemetry appender with explicit trace correlation and a
+  standalone Bazel integration test in CI.
 
 ### Changed
 
@@ -37,3 +39,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - UTC date patterns support the Lean 4.35 day-period fields (`b` and `B`)
   and generic time-zone name (`v`). Week-based fields retain their ISO
   calendar boundaries.
+- Updated the OpenTelemetry, gRPC, HTTP/2 and TLS archive pins to the
+  December 15 revisions in the optional integration.
+
+### Fixed
+
+- OpenTelemetry timestamps outside the OTLP range now use zero. Nested
+  attribute conversion skips overwritten values and preserves the order of
+  the surviving keys.
+- `mdc?` only converts the requested contextual binding.
+- Invalid async and duplicate-suppression settings fail before acquiring
+  sinks, including files opened in truncate mode.
+- Owner-supplied terminal events bypass ordinary filters during sequential
+  shutdown as well as atomic shutdown.

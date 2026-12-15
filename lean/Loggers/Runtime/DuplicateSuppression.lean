@@ -351,18 +351,18 @@ private def recordChildFailure
         | .startup => state.counters
     }
 
-private def appendChild (shared : SuppressionShared) (event : LogEvent) : IO Unit := do
+private def attemptAppend (shared : SuppressionShared) (action : IO Unit) : IO Unit := do
   try
-    shared.child.append event
+    action
   catch error =>
     recordChildFailure shared .append
     report shared .append error
 
 private def deliverPlan (shared : SuppressionShared) (plan : DeliveryPlan) : IO Unit := do
   for event in plan.synthetic do
-    appendChild shared event
+    attemptAppend shared (shared.child.append event)
   if let some event := plan.original? then
-    appendChild shared event
+    attemptAppend shared (shared.child.append event)
 
 private def releaseDelivery (shared : SuppressionShared) : IO Unit :=
   shared.state.atomically do
@@ -470,8 +470,9 @@ private def awaitDeliveries (shared : SuppressionShared) : IO Unit := do
 private def closeOwner
     (suppressor : DuplicateSuppressor)
     (upstreamFinalEvents : Array LogEvent) : IO Unit := do
+  let child := suppressor.shared.child
   let quiesceFailure? ← try
-    suppressor.shared.child.quiesce
+    child.quiesce
     pure (none : Option IO.Error)
   catch error =>
     pure (some error)
@@ -480,10 +481,10 @@ private def closeOwner
   let finalEvents := summaries ++ upstreamFinalEvents
   let closeFailure? ← do
     try
-      if !(← suppressor.shared.child.tryCloseAfter finalEvents) then
+      if !(← child.tryCloseAfter finalEvents) then
         for event in finalEvents do
-          appendChild suppressor.shared event
-        suppressor.shared.child.close
+          attemptAppend suppressor.shared (child.appendTerminal event)
+        child.close
       pure none
     catch error =>
       pure (some error)
@@ -501,7 +502,8 @@ private def closeOwner
     | some error => .error error
 
 /-- Fence new decisions, quiesce blocking child admission, await every selected
-delivery, then atomically hand final summaries to the child's close lifecycle.
+delivery, then hand final summaries to the child's atomic close if available.
+Sequential delivery reports each append failure and still closes the child.
 
 The first close caller owns any supplied terminal records. Concurrent and later
 callers share its exact result. -/
@@ -591,7 +593,7 @@ def DuplicateSuppressor.asStarted (suppressor : DuplicateSuppressor) : StartedAp
 def AppenderSpec.suppressDuplicates
     (spec : AppenderSpec)
     (options : DuplicateSuppressionOptions := {}) : AppenderSpec :=
-  spec.decorate fun services child => do
+  (spec.withValidation options.validate).decorate fun services child => do
     return (← DuplicateSuppressor.start child services options).asStarted
 
 end Runtime

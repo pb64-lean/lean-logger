@@ -1,5 +1,6 @@
 import Loggers
 import OpenTelemetry.Context
+import Std.Data.HashSet
 
 namespace Loggers.OpenTelemetry
 
@@ -23,10 +24,15 @@ mutual
     | .arr entries => .array (entries.map value)
     | .obj entries => .kvlist (bindings entries)
 
-  partial def bindings (entries : Array (String × LogValue)) : Array Attribute :=
-    entries.foldl (fun output (key, val) =>
-      if key.isEmpty then output else
-        (output.filter (·.key != key)).push { key, value := value val }) #[]
+  /-- Keep the last occurrence of each nonempty key, in last-occurrence order. -/
+  partial def bindings (entries : Array (String × LogValue)) : Array Attribute := Id.run do
+    let mut seen : Std.HashSet String := {}
+    let mut output := #[]
+    for (key, val) in entries.reverse do
+      unless key.isEmpty || seen.contains key do
+        seen := seen.insert key
+        output := output.push ({ key, value := value val } : Attribute)
+    return output.reverse
 end
 
 private def severity : Level → Logs.SeverityNumber
@@ -37,12 +43,12 @@ private partial def causeValue (cause : Cause) : AttributeValue :=
     (cause.detail.map (fun detail => #[⟨"detail", value detail⟩])).getD #[] ++
     (cause.inner.map (fun inner => #[⟨"inner", causeValue inner⟩])).getD #[])
 
-/-- Conversion consumes a strict event, never application thunks. Physical
-source paths are omitted. Context is supplied explicitly at the event boundary. -/
+/-- Convert a strict event with explicit trace context and omit physical source
+paths. Use OTLP's unset timestamp for instants outside the unsigned range. -/
 def event (entry : LogEvent) (context : Context := {}) : Logs.Event :=
   let nanoseconds := entry.timestamp.toNanosecondsSinceUnixEpoch.val
   context.correlate {
-    timeUnixNano := nanoseconds.toNat.toUInt64
+    timeUnixNano := if 0 ≤ nanoseconds && nanoseconds < 2^64 then nanoseconds.toNat.toUInt64 else 0
     severityNumber := severity entry.level
     severityText := entry.level.toUpperString
     scope := { name := entry.logger }
@@ -55,8 +61,8 @@ def event (entry : LogEvent) (context : Context := {}) : Logs.Event :=
     ] ++ (entry.cause.map (fun cause => #[⟨"exception", causeValue cause⟩])).getD #[]
   }
 
-/-- The appender borrows the destination; closing it flushes but never closes
-the shared OTel provider/channel. All export failures are isolated by Logger. -/
+/-- The appender borrows the destination. Closing it flushes without closing the
+shared OTel provider or channel. Emit failures are isolated and flush errors propagate. -/
 def appender (destination : Logs.Logger) (contextOf : LogEvent → Context := fun _ => {})
     (flush : IO Unit := pure ()) : Runtime.AppenderSpec :=
   Runtime.AppenderSpec.custom "opentelemetry" fun _ => pure {

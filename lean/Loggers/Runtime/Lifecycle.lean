@@ -222,9 +222,14 @@ private def closeRuntime
       done.resolve result
       replayResult result
 
-/-- Start a validated configuration and acquire its appenders in declaration order. -/
+/-- Check all decorator options before acquiring any appenders in declaration order. -/
 def CompiledConfig.start (config : CompiledConfig) : IO StartedRuntime := do
   let services ← config.runtimeServices.activate
+  for spec in config.appenderSpecs do
+    if let some message := spec.validationError? then
+      let error := IO.userError message
+      reportFailure services spec.name .startup error
+      throw error
   let appenders ← startAppenders services config.appenderSpecs.toList
   let state ← Std.Mutex.new ({} : RuntimeState)
   let close := closeRuntime state services appenders

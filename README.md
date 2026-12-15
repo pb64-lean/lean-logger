@@ -22,8 +22,9 @@ The library is organized into four layers:
 
 Typed context and event fields are separate namespaces. Fresh static bindings
 reject accidental duplicate names, deliberate rebinding is explicit, and typed
-values take precedence over values admitted through dynamic boundaries. Every
-accepted event contains canonical duplicate-free context and field collections.
+values take precedence over values admitted through dynamic boundaries. The
+logging forms produce duplicate-free context and field collections. Callers
+constructing `LogEvent` literals supply those collections directly.
 
 ## Quick start
 
@@ -70,6 +71,9 @@ def audit [HasKey ρ "requestId" String] : Logger ρ Unit := do
   log! .info "auditing {requestId}"
 ```
 
+`mdc?` looks up a name at runtime and converts only the selected binding. It
+prefers the newest visible typed value and falls back to a dynamic value.
+
 `fields!` constructs a separate fresh typed row consumed by one event. Fields
 are not ambient, are not visible through `mdc`, and are never propagated to a
 child task or snapshot. A `Secret α` masks its value as `"***"` through the
@@ -78,7 +82,7 @@ normal `ToLogValue` conversion path.
 Runtime-computed context enters through `withDynMDC` or `mergeDynMDC`;
 runtime-computed event facts enter through `EventFields.mergeDynamic`. Static
 and dynamic names must be nonempty, at most 128 characters, and contain only
-letters, digits, `_`, `-`, `.`, or `:`. Duplicate input and typed-name
+ASCII letters, digits, `_`, `-`, `.`, or `:`. Duplicate input and typed-name
 collisions are errors, and typed values always retain precedence.
 The `reject`, `preserve`, and `overwrite` policies apply only to collisions
 between dynamic sets.
@@ -95,7 +99,7 @@ strict escaping, UTC timestamps, and distinct `context` and `fields` objects.
 Non-finite floating-point values encode as `null`.
 
 `pattern%` validates and compiles a literal during elaboration. Its supported
-conversions are `%%`, `%n`, `%d{...}`, `%level`, `%logger`, `%msg`, `%cause`,
+conversions are `%%`, `%n`, `%d`, `%d{...}`, `%level`, `%logger`, `%msg`, `%cause`,
 `%X{key}`, `%mdc`, `%field{key}`, and `%fields`, with minimum/maximum widths and
 left alignment. Pattern widths are bounded at 4096 characters. Date
 specifications are retained in parsed form, so event rendering performs no
@@ -127,12 +131,21 @@ flush or close failures remain visible to their caller.
 Appender filters govern ordinary events entering the configured decorator
 tree. Owner-only terminal records and records synthesized inside a decorator
 bypass that outer chain so lifecycle and health summaries cannot be filtered
-by the component that generated them.
+by the component that generated them. Install custom write behavior with
+`AppenderSpec.mapStarted` before the filters are applied. Replacing only
+`append` on an already filtered appender leaves its terminal behavior intact.
+`tryCloseAfter` runs only an installed atomic close hook. Without one it
+returns `false` without writing or closing, even through nested filters.
+Sequential shutdown uses the unfiltered write and the appender's current
+`close` callback, including when the terminal batch is empty.
 
 `AppenderSpec.custom`, `.encoded`, `.console`, and `.file` create synchronous
-appenders. Acquired appenders serialize their own writes. Startup proceeds in
-declaration order and unwinds an acquired prefix in reverse on failure. Each
-started appender owns an idempotent close result; lifecycle-aware decorators
+appenders. Acquired appenders serialize their own writes. The runtime checks
+async and duplicate-suppression options across all appenders before opening
+any sinks. Custom decorators can register the same kind of check with
+`AppenderSpec.withValidation`. Startup proceeds in declaration order and
+unwinds an acquired prefix in reverse on failure. Each started appender
+owns an idempotent close result. Lifecycle-aware decorators
 fence admission, drain their owned work, flush, and release resources. If both
 the application and shutdown fail, the application error remains primary and
 the shutdown error is reported diagnostically.
@@ -193,9 +206,18 @@ the suppressor itself. Decisions and counters are atomic, but concurrent child
 deliveries can interleave according to the child appender. Flush ordering
 therefore requires caller synchronization. Close fences new decisions,
 quiesces child admission, waits for all selected delivery attempts, and then
-hands close summaries to the child's terminal close operation. This atomic
+hands close summaries to the child's terminal close operation. An atomic
 handoff lets a full lifecycle-aware child retain summaries outside its normal
-admission capacity before draining and closing.
+admission capacity before draining and closing. For a sequential child, the
+suppressor reports summary write failures as append diagnostics, increments
+`childFailures`, and still closes the child.
+
+## Optional OpenTelemetry integration
+
+The [OpenTelemetry adapter](integrations/otel/README.md) converts strict events
+to OpenTelemetry log records and can attach an explicit trace context per event.
+It lives in a separate Bazel module so the root library and Lake project stay
+independent of OpenTelemetry and its transports.
 
 ## Build and test
 
@@ -206,13 +228,21 @@ bazel build //...
 bazel test //...
 ```
 
+The root target pattern excludes both nested Bazel modules. Run their tests
+from the repository root with
+
+```sh
+(cd integration/downstream && bazel test //... --lockfile_mode=error)
+./integrations/otel/test.sh
+```
+
 The checked-in module lockfile and toolchain declaration make standalone Bazel
 builds reproducible. Dependency metadata changes must refresh the lockfile
 explicitly with `bazel mod graph --lockfile_mode=update` before ordinary locked
 builds resume.
 
-The supported compiler is Lean 4.35.0. Both the root Bazel module and the
-downstream fixture register the Nix toolchain from the pinned `rules_lean`
+The supported compiler is Lean 4.35.0. All three Bazel modules
+register the Nix toolchain from the pinned `rules_lean`
 archive at `@rules_lean//nix:toolchain.nix`. Lake uses the same release
 through `lean-toolchain` for editor support and compatibility builds.
 

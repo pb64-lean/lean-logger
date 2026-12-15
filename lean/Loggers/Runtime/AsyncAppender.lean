@@ -669,7 +669,7 @@ def AsyncAppender.asStarted (appender : AsyncAppender) : StartedAppender :=
 def AppenderSpec.async
     (spec : AppenderSpec)
     (options : AsyncOptions := {}) : AppenderSpec :=
-  spec.decorate fun services child => do
+  (spec.withValidation options.validate).decorate fun services child => do
     return (← AsyncAppender.start child services options).asStarted
 
 end Runtime

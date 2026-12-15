@@ -25,3 +25,9 @@ jobs:
     with:
       run: cd integration/downstream && bazel test //... --lockfile_mode=error --test_output=errors --color=yes --curses=no
       timeout_minutes: 120
+
+  otel:
+    uses: pb64-lean/.github/.github/workflows/integration.yml@main
+    with:
+      run: ./integrations/otel/test.sh
+      timeout_minutes: 120

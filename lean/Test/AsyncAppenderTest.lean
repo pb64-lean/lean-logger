@@ -31,12 +31,11 @@ private partial def waitUntil (condition : IO Bool) : IO Unit := do
     waitUntil condition
 
 private def expectError (action : IO Unit) (fragment : String) (label : String) : IO Unit := do
-  try
-    action
-    fail s!"{label}: expected failure"
-  catch error =>
-    expect ((toString error).contains fragment)
-      s!"{label}: unexpected error: {error}"
+  match ← action.toBaseIO with
+  | .ok () => fail s!"{label}: expected failure"
+  | .error error =>
+      expect ((toString error).contains fragment)
+        s!"{label}: unexpected error: {error}"
 
 private def event (message : String) : LogEvent :=
   { timestamp := 0
@@ -364,6 +363,23 @@ private def testConcurrentCloseAndExactJoin : IO Unit := do
   expectEq (← closeCalls.get) 1 "exact child close"
   expectEq (← appender.stats).phase .closed "joined closed phase"
 
+private def testFilteredChildCloseOverride : IO Unit := do
+  let check (shutdown : AsyncAppender → IO Unit) (expected : Array String) : IO Unit := do
+    let operations ← IO.mkRef (#[] : Array String)
+    let child : StartedAppender := {
+      name := "filtered"
+      append := fun logged => operations.modify (·.push logged.message)
+      close := fail "called the original close after it was replaced"
+    }
+    let filtered := child.withFilters #[.constant .deny]
+    let cleanup : IO Unit := operations.modify (·.push "cleanup")
+    let appender ← AsyncAppender.start { filtered with close := cleanup }
+    shutdown appender
+    appender.close
+    expectEq (← operations.get) expected "filtered child shutdown"
+  check AsyncAppender.close #["cleanup"]
+  check (fun appender => appender.closeAfter #[event "terminal"]) #["terminal", "cleanup"]
+
 private def testNestedBlockingCloseProgress : IO Unit := do
   let gate ← Gate.new
   let capture ← Capture.new
@@ -541,6 +557,7 @@ def runAll : IO Unit := do
   testFlushFailureIsolation
   testChildFailureIsolation
   testConcurrentCloseAndExactJoin
+  testFilteredChildCloseOverride
   testNestedBlockingCloseProgress
   testSupervisedWorkerFailure
   testFailedCloseResult

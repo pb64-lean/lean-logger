@@ -23,7 +23,7 @@ error: Unknown constant `Loggers.HasKey.findImpl`
 #check Loggers.HasKey.findImpl
 
 /--
-error:
+error: invalid {...} notation, constructor for `HasKey` is marked as private
 -/
 #guard_msgs (error, substring := true) in
 #check ({ findImpl := fun env => env.1 } : HasKey [("identity", Nat)] "identity" Nat)
@@ -411,6 +411,22 @@ private structure CountedContext where
 private unsafe instance : ToLogValue CountedContext where
   toLogValue value := observe value.calls (.str "context")
 
+private unsafe def testSelectiveLookup : IO Unit := do
+  let calls ← IO.mkRef 0
+  let events ← IO.mkRef ([] : List LogEvent)
+  let result ← runWith (capturingCore events) <| withDynMDC "identity" (.str "dynamic") do
+    pushNew "identity" "outer" do
+      rebindMDC "identity" "inner" do
+        pushNew "counted" ({ calls } : CountedContext) do
+          expectEq (← mdc? "missing") none "missing context lookup"
+          expectEq (← mdc? "identity") (some (.str "inner")) "newest typed binding wins"
+          expectEq (← calls.get) 0 "unrelated context conversion"
+          expectEq (← mdc? "counted") (some (.str "context")) "selected context lookup"
+    expectEq (← mdc? "identity") (some (.str "dynamic")) "dynamic lookup after restoration"
+  match result with
+  | .error error => fail s!"context lookup failed: {error}"
+  | .ok () => expectEq (← calls.get) 1 "selected context conversion"
+
 private unsafe def disabledProgram
     (contextCalls messageCalls fieldCalls causeCalls : IO.Ref Nat) : Logger [] Unit :=
   pushNew "explosive" ({ calls := contextCalls } : CountedContext) do
@@ -566,6 +582,7 @@ unsafe def runAll : IO Unit := do
   testDynamicPolicies
   testEventFieldPolicies
   testContextUtilities
+  testSelectiveLookup
   testDisabledLaziness
   testFailureHelpers
   testFailureLoggingIsObservational
