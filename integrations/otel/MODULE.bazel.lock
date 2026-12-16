@@ -259,7 +259,7 @@
     "@@googleapis+//:extensions.bzl%switched_rules": {
       "general": {
         "bzlTransitiveDigest": "vG6fuTzXD8MMvHWZEQud0MMH7eoC4GXY0va7VrFFh04=",
-        "usagesDigest": "jkslxl7ZnXMpz5SmwkqRHb+sKMbOujtrSmg7HiGxlYI=",
+        "usagesDigest": "G6Alol+pMp+W4yN0jvr83tX5p2QMuP6cnGSTovK482I=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},
@@ -1177,7 +1177,7 @@
     },
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
-        "bzlTransitiveDigest": "wBGvgrtpyQNQj/b0vK6QfL6t2D8rHEpWAlVk7wgQ9h0=",
+        "bzlTransitiveDigest": "Nc4sTS2xxDYjEi2y/DLAyUTNfGMIu0VPT1wupiClfWk=",
         "usagesDigest": "c0KkE1io/BuMcRn2m/i1qO2PfQDWI4kdPH28NHpNe+c=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
