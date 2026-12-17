@@ -17,10 +17,30 @@ private def jsonOption (render : α → String) : Option α → String
   | none => "null"
   | some value => render value
 
+-- A finite binary64 value is exactly m * 2^e. For negative e, multiplying
+-- m by 5^(-e) gives the exact decimal coefficient with -e decimal places.
+-- Round once, using integers, to the 17 significant digits sufficient for
+-- binary64 round trips. Keep both ordinary and scientific notation compact.
 private def jsonFloat (value : Float) : String :=
-  match Lean.JsonNumber.fromFloat? value with
-  | .inl _ => "null"
-  | .inr number => number.toString
+  match value.toModel.unpack with
+  | .notANumber | .infinity _ => "null"
+  | .zero .negative => "-0.0"
+  | .zero .positive => "0"
+  | .finite sign m e _ =>
+      let places := (-e).toNat
+      let exact := (m <<< e.toNat) * 5 ^ places
+      let cut := (toString exact).length - 17
+      let scale := 10 ^ cut
+      let rounded := (exact + scale / 2) / scale
+      let exponent := (cut : Int) - places
+      let coefficient := sign.apply rounded
+      let digits := (toString rounded).length - 1
+      let scientificExponent := exponent + digits
+      if scientificExponent < -4 || scientificExponent >= 17 then
+        let number : Lean.JsonNumber := ⟨coefficient, digits⟩
+        number.toString ++ "e" ++ toString scientificExponent
+      else
+        Lean.JsonNumber.toString ⟨coefficient, (-exponent).toNat⟩
 
 /-- Strict JSON rendering for a structured value. Non-finite floats become `null`. -/
 partial def renderLogValueJson : LogValue → String

@@ -5,12 +5,14 @@ import Init.System.Promise
 namespace Loggers
 namespace Runtime
 
+private abbrev RuntimeCloseResult := Except Internal.LifecycleFailure Unit
+
 private inductive RuntimePhase where
   | open
   | closing
       (drained : IO.Promise Unit)
-      (done : IO.Promise (Except IO.Error Unit))
-  | closed (result : Except IO.Error Unit)
+      (done : IO.Promise RuntimeCloseResult)
+  | closed (result : RuntimeCloseResult)
 
 private structure RuntimeState where
   phase : RuntimePhase := .open
@@ -24,56 +26,22 @@ structure StartedRuntime where
   private services : RuntimeServices
   private state : Std.Mutex RuntimeState
 
-private def reportFailure
+-- Report each failure in its own appender's scope and still visit every appender.
+private def runLifecycle
     (services : RuntimeServices)
-    (component : String)
+    (appenders : Array StartedAppender)
     (operation : DiagnosticOperation)
-    (error : IO.Error) : IO Unit :=
-  services.report { component, operation, message := toString error }
+    (action : StartedAppender → IO Unit) : IO (Option Internal.LifecycleFailure) := do
+  let mut failure? := none
+  for appender in appenders do
+    let next? ← Internal.attemptLifecycle services appender operation (action appender)
+    failure? := Option.merge Internal.LifecycleFailure.combine failure? next?
+  pure failure?
 
 private def closeAppenders
     (services : RuntimeServices)
-    (appenders : Array StartedAppender) : IO (Option IO.Error) := do
-  let mut firstFailure? : Option IO.Error := none
-  for appender in appenders.toList.reverse do
-    try
-      appender.close
-    catch error =>
-      reportFailure services appender.name .close error
-      if firstFailure?.isNone then
-        firstFailure? := some error
-  pure firstFailure?
-
-private def quiesceAppenders
-    (services : RuntimeServices)
-    (appenders : Array StartedAppender) : IO (Option IO.Error) := do
-  let mut firstFailure? : Option IO.Error := none
-  for appender in appenders do
-    try
-      appender.quiesce
-    catch error =>
-      reportFailure services appender.name .close error
-      if firstFailure?.isNone then
-        firstFailure? := some error
-  pure firstFailure?
-
-private def flushAppenders
-    (services : RuntimeServices)
-    (appenders : Array StartedAppender) : IO (Option IO.Error) := do
-  let mut firstFailure? : Option IO.Error := none
-  for appender in appenders do
-    try
-      appender.flush
-    catch error =>
-      reportFailure services appender.name .flush error
-      if firstFailure?.isNone then
-        firstFailure? := some error
-  pure firstFailure?
-
-private def unwindStarted
-    (services : RuntimeServices)
-    (appenders : Array StartedAppender) : IO Unit := do
-  discard <| closeAppenders services appenders
+    (appenders : Array StartedAppender) : IO (Option Internal.LifecycleFailure) :=
+  runLifecycle services appenders.reverse .close StartedAppender.close
 
 private def startAppenders
     (services : RuntimeServices)
@@ -82,16 +50,11 @@ private def startAppenders
   match specs with
   | [] => pure started
   | spec :: rest =>
-      let result : Except IO.Error StartedAppender ← try
-        pure (Except.ok (← spec.start services))
-      catch error =>
-        pure (Except.error error)
-      match result with
-      | .ok appender =>
-          startAppenders services rest (started.push appender)
+      let start := spec.startWithFailureReporting services started
+      match ← start.toBaseIO with
+      | .ok appender => startAppenders services rest (started.push appender)
       | .error error =>
-        reportFailure services spec.name .startup error
-        unwindStarted services started
+        discard <| closeAppenders services started
         throw error
 
 private def admitEvent (state : Std.Mutex RuntimeState) : IO Bool :=
@@ -122,7 +85,7 @@ private def emitRuntime
     (appenders : Array StartedAppender)
     (event : LogEvent) : IO Unit := do
   if !(← admitEvent state) then
-    services.report {
+    services.reportFor appenders {
       component := "runtime"
       operation := .append
       message := "event rejected after logging runtime began closing"
@@ -141,19 +104,19 @@ private def awaitUnitPromise (label : String) (promise : IO.Promise Unit) : IO U
   | none => throw <| IO.userError s!"{label} promise was dropped"
 
 private def awaitClosePromise
-    (promise : IO.Promise (Except IO.Error Unit)) : IO (Except IO.Error Unit) := do
+    (promise : IO.Promise RuntimeCloseResult) : IO RuntimeCloseResult := do
   match ← IO.wait promise.result? with
   | some result => pure result
   | none => throw <| IO.userError "runtime close promise was dropped"
 
-private def replayResult : Except IO.Error Unit → IO Unit
+private def replayResult (services : RuntimeServices) : RuntimeCloseResult → IO Unit
   | .ok () => pure ()
-  | .error error => throw error
+  | .error failure => failure.rethrow services
 
 private inductive RuntimeSnapshot where
   | open
-  | closing (done : IO.Promise (Except IO.Error Unit))
-  | closed (result : Except IO.Error Unit)
+  | closing (done : IO.Promise RuntimeCloseResult)
+  | closed (result : RuntimeCloseResult)
 
 private def snapshotRuntime (state : Std.Mutex RuntimeState) : IO RuntimeSnapshot :=
   state.atomically do
@@ -168,21 +131,21 @@ private def flushRuntime
     (appenders : Array StartedAppender) : IO Unit := do
   match ← snapshotRuntime state with
   | .open =>
-      match ← flushAppenders services appenders with
-      | some error => throw error
+      match ← runLifecycle services appenders .flush StartedAppender.flush with
+      | some failure => failure.rethrow services
       | none => pure ()
   | .closing done =>
-      replayResult (← awaitClosePromise done)
+      replayResult services (← awaitClosePromise done)
   | .closed result =>
-      replayResult result
+      replayResult services result
 
 private inductive CloseDecision where
   | owner
       (drained : IO.Promise Unit)
-      (done : IO.Promise (Except IO.Error Unit))
+      (done : IO.Promise RuntimeCloseResult)
       (alreadyDrained : Bool)
-  | wait (done : IO.Promise (Except IO.Error Unit))
-  | finished (result : Except IO.Error Unit)
+  | wait (done : IO.Promise RuntimeCloseResult)
+  | finished (result : RuntimeCloseResult)
 
 private def closeRuntime
     (state : Std.Mutex RuntimeState)
@@ -202,25 +165,33 @@ private def closeRuntime
         pure (CloseDecision.finished result)
   match decision with
   | .wait done =>
-      replayResult (← awaitClosePromise done)
+      replayResult services (← awaitClosePromise done)
   | .finished result =>
-      replayResult result
+      replayResult services result
   | .owner drained done alreadyDrained =>
       if alreadyDrained then
         drained.resolve ()
       -- Wake blocking admission while keeping every destination alive for routes
       -- that crossed the runtime fence before shutdown began.
-      let quiesceFailure? ← quiesceAppenders services appenders
+      let quiesceFailure? ← runLifecycle services appenders .close StartedAppender.quiesce
       awaitUnitPromise "runtime drain" drained
       let closeFailure? ← closeAppenders services appenders
-      let failure? := match quiesceFailure? with
-        | some error => some error
-        | none => closeFailure?
-      let result := failure?.map Except.error |>.getD (.ok ())
+      let failure? := Option.merge Internal.LifecycleFailure.combine quiesceFailure? closeFailure?
+      let result : RuntimeCloseResult := match failure? with
+        | some failure => .error failure
+        | none => .ok ()
       state.atomically do
         modify fun current => { current with phase := .closed result }
       done.resolve result
-      replayResult result
+      replayResult services result
+
+-- Link the runtime and retain explicit claims once at entry, across every
+-- appender, any drain or join, and the final replay. Hooks remain unpinned.
+private def withExplicitSuppression
+    (operation : Std.Mutex RuntimeState → RuntimeServices → Array StartedAppender → IO Unit)
+    (state : Std.Mutex RuntimeState) (services : RuntimeServices)
+    (appenders : Array StartedAppender) : IO Unit :=
+  services.withOperationGuards (operation state services appenders) appenders
 
 /-- Check all decorator options before acquiring any appenders in declaration order. -/
 def CompiledConfig.start (config : CompiledConfig) : IO StartedRuntime := do
@@ -228,11 +199,11 @@ def CompiledConfig.start (config : CompiledConfig) : IO StartedRuntime := do
   for spec in config.appenderSpecs do
     if let some message := spec.validationError? then
       let error := IO.userError message
-      reportFailure services spec.name .startup error
+      services.reportFor #[] { component := spec.name, operation := .startup, message }
       throw error
   let appenders ← startAppenders services config.appenderSpecs.toList
   let state ← Std.Mutex.new ({} : RuntimeState)
-  let close := closeRuntime state services appenders
+  let close := withExplicitSuppression closeRuntime state services appenders
   let core : CoreCtx IO := {
     enabled := fun logger level => pure (config.enabled logger level)
     now := config.timestampNow
@@ -252,7 +223,7 @@ def LogConfig.start (config : LogConfig) : IO StartedRuntime :=
 This is not a global producer barrier. Callers that need every previously
 started emission included must synchronize those producers before flushing. -/
 def StartedRuntime.flush (runtime : StartedRuntime) : IO Unit :=
-  flushRuntime runtime.state runtime.services runtime.appenders
+  withExplicitSuppression flushRuntime runtime.state runtime.services runtime.appenders
 
 /-- Close every appender in reverse acquisition order exactly once.
 
@@ -260,9 +231,13 @@ The runtime first fences new sink calls, quiesces blocking decorators without
 releasing their children, waits for every already-admitted route, then closes
 appenders in reverse acquisition order. Application-owned producer tasks should
 still be stopped before close when the application needs to know that they
-submitted all intended events. -/
+submitted all intended events.
+
+Each appender reports failures in its own scope. Close and subsequent flushes
+replay the first error. An observer inherits suppression only if its guard
+participated in every failure and all failures were suppressed. -/
 def StartedRuntime.close (runtime : StartedRuntime) : IO Unit :=
-  closeRuntime runtime.state runtime.services runtime.appenders
+  runtime.core.close
 
 /-- Run one empty-row logging computation under a bracketed runtime.
 
@@ -271,25 +246,15 @@ assumes the action has quiesced any logging producers it started before it
 returns. -/
 def run (config : LogConfig) (action : Logger [] α) : IO α := do
   let runtime ← config.start
-  let applicationResult : Except IO.Error α ← try
-    pure (Except.ok (← runWith runtime.core action))
-  catch error =>
-    pure (Except.error error)
-  let closeResult : Except IO.Error Unit ← try
-    runtime.close
-    pure (Except.ok ())
-  catch error =>
-    pure (Except.error error)
-  match applicationResult, closeResult with
-  | .ok value, .ok () => pure value
-  | .ok _, .error closeError => throw closeError
-  | .error applicationError, .ok () => throw applicationError
-  | .error applicationError, .error closeError =>
-      runtime.services.report {
-        component := "runtime"
-        operation := .close
-        message := s!"shutdown also failed while preserving the application error: {closeError}"
-      }
+  match ← (runWith runtime.core action).toBaseIO with
+  | .ok value =>
+      runtime.close
+      pure value
+  | .error applicationError =>
+      -- Isolate the shutdown replay without linking sibling appenders through the fallback.
+      discard <| runtime.services.attemptObserved #[] runtime.close
+        (some ("runtime", .close)) fun error =>
+          s!"shutdown also failed while preserving the application error: {error}"
       throw applicationError
 
 end Runtime

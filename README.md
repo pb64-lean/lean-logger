@@ -54,9 +54,20 @@ def main : IO Unit :=
 
 The `log!`, `logErr!`, `logFailure!`, and `tapError!` forms defer messages,
 causes, context conversion, field construction, clock access, and sink work
-until the effective level accepts the event. Their default logger name and
-provenance come from the lexical call site; `withLogger` provides an explicit
-scoped override.
+until the effective level accepts the event. This includes nested actions such
+as `log! .debug "{← describeRequest}"` and `←` in field values. The failure
+helpers log only on error. They catch only `IO.Error` from logging to
+preserve the original result or exception. A discarded logging error cannot
+change whether the runtime reports the original failure, even when both
+errors are identical.
+
+Code polymorphic in the carrier `m` that calls `logFailure!`, `logFailureWith`,
+or `logFailureNamed` needs `[MonadReplayScope m]`. Lean supplies this instance
+for `IO`, standard pure carriers such as `Except`, and their usual transformer
+stacks.
+
+The default logger name and provenance come from the lexical call site.
+`withLogger` provides an explicit scoped override.
 
 ## Typed context and fields
 
@@ -70,6 +81,11 @@ def audit [HasKey ρ "requestId" String] : Logger ρ Unit := do
   let requestId : String ← mdc "requestId"
   log! .info "auditing {requestId}"
 ```
+
+`mdc` and `EventFields.get` can skip a binding only when Lean can establish that
+its key differs from the requested key. A variable key that might shadow the
+requested key prevents lookup through that binding. The three-argument
+`HasKey` constraint requires a visible `KeyPath`.
 
 `mdc?` looks up a name at runtime and converts only the selected binding. It
 prefers the newest visible typed value and falls back to a dynamic value.
@@ -96,15 +112,17 @@ inheritance guarantee.
 `compactText`, `compactTextLine`, `json`, `jsonLine`, and `jsonBytes` are stable
 built-in layouts and encoders. JSON uses a fixed top-level property order,
 strict escaping, UTC timestamps, and distinct `context` and `fields` objects.
-Non-finite floating-point values encode as `null`.
+Finite floats use enough significant decimal digits to round-trip to binary64.
+Negative zero encodes as `-0.0`. Non-finite floating-point values encode as `null`.
 
 `pattern%` validates and compiles a literal during elaboration. Its supported
 conversions are `%%`, `%n`, `%d`, `%d{...}`, `%level`, `%logger`, `%msg`, `%cause`,
 `%X{key}`, `%mdc`, `%field{key}`, and `%fields`, with minimum/maximum widths and
 left alignment. Pattern widths are bounded at 4096 characters. Date
 specifications are retained in parsed form, so event rendering performs no
-pattern parsing. Optional schemas catch a misspelled key or use of the wrong
-namespace without requiring every event to populate it:
+pattern parsing. Optional schemas use exact, case-sensitive string equality
+at compile time and runtime. They catch misspellings and namespace mistakes
+without requiring every event to populate a key.
 
 ```lean
 def contextSchema := ["requestId", "tenant"]
@@ -124,9 +142,66 @@ Logger thresholds use the longest matching dotted segment prefix. Filters are
 effectful and run in declaration order, stopping on `accept` or `deny`; an
 all-`neutral` chain accepts. Per-event append failures are observational: they
 are sent to a best-effort diagnostic hook while other appenders continue.
-Recursive or overlapping diagnostics are dropped while that hook is active,
-and failures raised by the hook itself are contained. Startup and explicit
-flush or close failures remain visible to their caller.
+The runtime drops recursive and overlapping diagnostics and contains hook
+failures. Directly composed decorators share diagnostic suppression even
+when they use separate services. Closing a composition releases the links
+between those services. A retained handle reconnects its guards for each
+call, so a cached failure keeps its original reporting decision. Queued
+work carries the submitting appender view's guards through delivery.
+
+While a hook or a suppressed delivery is active, async offers into that tree
+from any thread carry suppression through delivery. Each terminal record and
+duplicate summary keeps the batch's suppression even if the hook returns
+between writes. A custom `withTerminalBatch` callback carries the hook on its
+own thread for writes and queue admission, even when an empty batch causes a
+child to emit a summary. Between writes, direct reports and independent
+cleanup failures can still reach the diagnostic hook.
+
+Flush, quiesce, and close retain explicit `withDiagnosticsSuppressed` claims
+from entry through completion. This covers every appender in a runtime flush
+or shutdown, including the final flush and close of serialized targets.
+If decorator construction fails, the claim also covers child cleanup.
+`RuntimeServices.closeAfterFor` carries the owner's explicit fallback through
+terminal delivery and retirement, including an empty batch on a worker.
+Restoring an explicit claim on a worker also suppresses operations already
+in progress on the same tree. Lifecycle waits never extend a hook's lifetime.
+Independent trees can still report failures. Hooks should be nonblocking.
+Startup and explicit flush or close failures remain visible to their caller.
+
+An appender using the process fallback guard observes its owner's suppression
+through the calling thread's view. Each routed append uses its own appender's
+guards. Serialized appenders and built-in decorators have distinct identities
+even when they share a runtime. Direct decorator calls inherit the innermost
+matching view. A fallback view cannot silence an ordinary sibling during a
+nested call or claim another runtime's guards on a different thread.
+This isolation includes bare destinations reached through a separate route.
+Because pure `withDiagnosticGuards` cannot assign fresh identities in safe Lean,
+compose custom wrappers that call multiple siblings before applying it, or give
+each sibling a distinct identity with `AppenderSpec.start` or `StartedAppender.serialized`.
+A newly observed write failure replaces the reporting decision for an earlier
+identical error. This includes a direct append rejected before the child
+runs, even when a wrapped call already returned the same error.
+
+When several lifecycle steps fail, a guard inherits suppression only if it
+participated in every failure and all were suppressed. For other participants,
+the combined error replaces any earlier suppression. Serialized targets,
+async workers, duplicate suppressors, and runtimes preserve these decisions
+on later flush and close calls, even after the original view expires.
+Reconnecting a guard through a new wrapper cannot change which failures
+it participated in. If a participant reports and rethrows the error, guards
+that suppressed every failure keep their decision. Nested guarded callbacks
+and atomic terminal batches preserve that decision when the error escapes.
+Independent trees keep separate decisions even when they replay identical errors.
+
+An explicit `RuntimeServices.report` lets all active observers on the same tree,
+thread, and replay depth deduplicate an identical diagnostic. A replay delivers
+all guard decisions and cached reports to the innermost `withFailureReporting`
+call, even when it observes a different tree. If that call consumes the error,
+outer observers see no replay. If it propagates the error, the decisions and
+reports travel together and retain their original owners. Within one observer,
+a newer recorded replay of the same error replaces the previous decisions
+and cached reports. A raw `throw` alone leaves the previous replay intact.
+Errors that merely render alike remain distinct.
 
 Appender filters govern ordinary events entering the configured decorator
 tree. Owner-only terminal records and records synthesized inside a decorator
@@ -134,10 +209,23 @@ bypass that outer chain so lifecycle and health summaries cannot be filtered
 by the component that generated them. Install custom write behavior with
 `AppenderSpec.mapStarted` before the filters are applied. Replacing only
 `append` on an already filtered appender leaves its terminal behavior intact.
-`tryCloseAfter` runs only an installed atomic close hook. Without one it
-returns `false` without writing or closing, even through nested filters.
-Sequential shutdown uses the unfiltered write and the appender's current
-`close` callback, including when the terminal batch is empty.
+`closeAfter` and both built-in decorators use the atomic hook installed by
+`withTerminalBatch` even for an empty batch. Replacing `close` leaves that
+hook intact. Without a hook, `tryCloseAfter` returns `false` without writing
+or closing, even through nested filters. Sequential shutdown then uses the
+unfiltered write and the appender's current `close` callback. Both paths
+release lifecycle links even if a replacement callback fails. A fresh record
+returned by `mapStarted` retains both its own and the child's lifecycle releases.
+
+For an appender without guards, shutdown combines failures independently for
+each guard. One unsuppressed write or close failure makes the combined error
+reportable for that guard, even if it suppressed the same error earlier.
+Only the innermost reporting frame receives the full set of decisions. If it
+discards the error, outer observers keep their original decisions.
+
+A successful guarded append, flush, quiesce, or close also discards any cached
+failures it catches during cleanup. This includes atomic `withTerminalBatch`
+callbacks even for an empty batch.
 
 `AppenderSpec.custom`, `.encoded`, `.console`, and `.file` create synchronous
 appenders. Acquired appenders serialize their own writes. The runtime checks
@@ -180,25 +268,30 @@ offer may evict an event whose offer was admitted. Flush barriers protect
 earlier queued events from later eviction; if every queued event is protected,
 the incoming event is reported as `droppedNewest`. Concurrent producers must
 still be synchronized when a flush needs to define a global admission cut.
-During owner quiescence, ordinary direct offers return `quiesced`, while the
-started-appender path continues admitting records whose ownership already
-transferred through an enclosing lifecycle fence. Final owner records are
-retained outside the normal capacity budget and handed to the child through
-its terminal close operation after normal queued work, so nested blocking
-asynchronous appenders make shutdown progress without dropping or reordering
-retained records. Normal and terminal admissions and completions have separate
-counters. `AsyncAppender.requestFailure` supplies an explicit supervised
-failure transition: it fences admission, fails queued flush barriers, clears
-queued work, retires the child, and makes later flush and close calls replay
-the same error.
+
+Use `AsyncAppender.offer` to inspect the admission result, including overflow
+drops. `AsyncAppender.append` applies the same overflow policy and throws on
+lifecycle rejection. During owner quiescence, `offer` returns `quiesced` and
+direct `append` throws. The started-appender path continues admitting records
+whose ownership already transferred through an enclosing lifecycle fence.
+
+Final owner records are retained outside the normal capacity budget and
+handed to the child through its terminal close operation after normal queued
+work, so nested blocking asynchronous appenders make shutdown progress without
+dropping or reordering retained records. Normal and terminal admissions and
+completions have separate counters. `AsyncAppender.requestFailure` fences
+admission, fails queued flush barriers, clears queued work, retires the child,
+and makes later flush and close calls replay the same error.
 
 ## Duplicate suppression
 
 `.suppressDuplicates` installs a bounded decorator keyed by logger, full
 provenance, level, cause summary, and an optional allowlist of stable event
 fields. Message text, context, and non-allowlisted event fields do not fragment
-the key. Configuration sets the number of originals allowed in a timestamp
-window and the capacity of a deterministic least-recently-used table.
+the key. Stable fields compare structurally, including nested arrays and
+objects. All NaNs compare equal for suppression, and positive and negative
+zero share a key. Configuration sets the number of originals allowed in a
+timestamp window and the capacity of a deterministic least-recently-used table.
 
 The first denied event emits a suppression-start record. Resumption, eviction,
 and close emit summaries with `suppressedCount`; these synthetic records bypass

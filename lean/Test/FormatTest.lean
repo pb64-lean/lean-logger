@@ -47,6 +47,35 @@ error: Tactic `decide` proved
 def invalidSchemaPattern : Layout :=
   pattern% (contextSchema := AppContext) "%X{absent}"
 
+section
+
+local instance : Membership String (List String) where
+  mem names key := names.any (fun name => name.toList.map Char.toLower == key.toList.map Char.toLower) = true
+
+local instance (key : String) (names : List String) : Decidable (key ∈ names) :=
+  inferInstanceAs (Decidable (names.any (fun name => name.toList.map Char.toLower == key.toList.map Char.toLower) = true))
+
+example : "CODE" ∈ ["code"] := by decide
+
+/--
+error: Tactic `decide` proved
+-/
+#guard_msgs (error, substring := true) in
+def wrongContextCase : Layout :=
+  pattern% (contextSchema := ["code"]) "%X{CODE}"
+
+/--
+error: Tactic `decide` proved
+-/
+#guard_msgs (error, substring := true) in
+def wrongFieldCase : Layout :=
+  pattern% (fieldSchema := ["code"]) "%field{CODE}"
+
+private def exactCase : Layout :=
+  pattern% (contextSchema := ["code"]) (fieldSchema := ["code"]) "%X{code} %field{code}"
+
+end
+
 /--
 error: Type mismatch
 -/
@@ -133,6 +162,14 @@ private def testText : IO Unit := do
   expectEq (renderLogValueText (.str "two words")) "\"two words\"" "quoted text value"
   expectEq (renderLogValueText (.arr #[.nat 1, .bool true])) "[1,true]" "text array"
 
+private def expectFloatRoundTrip (value : Float) : IO Unit := do
+  let text := renderLogValueJson (.float value)
+  let .ok (.num number) := Lean.Json.parse text
+    | fail s!"expected a JSON number for bits {value.toBits}, got {text}"
+  -- JsonNumber uses an Int mantissa and discards the sign of zero.
+  let parsed := if number.mantissa == 0 && text.startsWith "-" then -0.0 else number.toFloat
+  expectEq parsed.toBits value.toBits s!"binary64 round trip through {text}"
+
 private def testJson : IO Unit := do
   expectEq (json event) expectedJson "stable JSON"
   expectValidJson (json event) "stable JSON parse"
@@ -156,6 +193,13 @@ private def testJson : IO Unit := do
   let finite := renderLogValueJson (.float (-12.5))
   expect (finite != "null") "finite JSON number"
   expectValidJson finite "finite JSON number parse"
+  expectEq (renderLogValueJson (.float (-0.0))) "-0.0" "negative zero sign"
+  for value in [0.0, -0.0, -12.5, 1.0 / 4194304.0, 0.1, 1.0 / 3.0,
+      Float.ofBits 1, Float.ofBits 2, Float.ofBits 0x8000000000000001,
+      Float.ofBits 0x000fffffffffffff, Float.ofBits 0x0010000000000000,
+      Float.ofBits 0x3fefffffffffffff, Float.ofBits 0x3ff0000000000001,
+      Float.ofBits 0x7fefffffffffffff, Float.ofBits 0xffefffffffffffff] do
+    expectFloatRoundTrip value
   let escapedObject :=
     renderLogValueJson (.obj #[("key\"\n\\", .str "value\t")])
   expectEq escapedObject "{\"key\\\"\\n\\\\\":\"value\\u0009\"}" "escaped JSON key"
@@ -175,6 +219,8 @@ private def testCompiledPatterns : IO Unit := do
       "outcome=ok count=2")
     "compile-time pattern"
   expectEq (schemaLayout event) "r-1 ok" "schema-checked pattern"
+  expectEq (exactCase { event with context := [("code", .nat 1)], fields := [("code", .nat 2)] })
+    "1 2" "canonical schema membership"
   expectEq (literalLayout event) "literal %" "inferred literal pattern"
   let utcLayout : Layout := pattern% "%d{uuuu-MM-dd'T'HH:mm:ssX}"
   expectEq (utcLayout event) "1970-01-01T00:00:00Z" "UTC date pattern"
@@ -201,6 +247,10 @@ private def testCompiledPatterns : IO Unit := do
   expectEq compiled.fieldKeys [] "dynamic field keys"
 
 private def testPatternDiagnostics : IO Unit := do
+  expectPatternError (Pattern.compile "%X{CODE}" { context? := some ["code"] })
+    0 "context key 'CODE' is not present in the context schema" "case-sensitive context"
+  expectPatternError (Pattern.compile "%field{CODE}" { field? := some ["code"] })
+    0 "event-field key 'CODE' is not present in the field schema" "case-sensitive field"
   expectPatternError (Pattern.compile "abc %wat") 4
     "unknown conversion '%wat'" "unknown conversion"
   expectPatternError (Pattern.compile "%X{}") 0

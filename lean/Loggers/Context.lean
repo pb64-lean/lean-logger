@@ -1,4 +1,6 @@
+import Std.Data.HashMap.Basic
 import Std.Data.HashSet
+import Std.Sync.Mutex
 import Loggers.Event
 
 namespace Loggers
@@ -30,22 +32,29 @@ def Env : Row → Type
   | [] => PUnit
   | (_, valueType) :: rest => valueType × Env rest
 
-/-- Evidence that the first visible occurrence of `key` has type `valueType`. -/
-class HasKey (row : Row) (key : String) (valueType : outParam Type) where
+/-- A lookup path and the decidable condition that every skipped key differs.
+The condition is an output so instance search can collect the whole path before
+Lean checks it against `true` at ordinary definitional equality transparency. -/
+class KeyPath (row : Row) (key : String) (valueType : outParam Type)
+    (visible : outParam Bool) where
   private mk ::
-  private findImpl : Env row → valueType
+  private findImpl : visible = true → Env row → valueType
+
+/-- Evidence that the first visible occurrence of `key` has type `valueType`. -/
+abbrev HasKey (row : Row) (key : String) (valueType : Type) :=
+  KeyPath row key valueType true
 
 /-- Retrieve a typed value using canonical first-visible lookup evidence. -/
 private def HasKey.find (key : String) [inst : HasKey row key valueType]
     (env : Env row) : valueType :=
-  inst.findImpl env
+  inst.findImpl rfl env
 
 private instance headHasKey : HasKey ((key, valueType) :: rest) key valueType where
-  findImpl env := env.1
+  findImpl _ env := env.1
 
-private instance (priority := low) tailHasKey [inst : HasKey rest key valueType] :
-    HasKey ((other, otherType) :: rest) key valueType where
-  findImpl env := inst.findImpl env.2
+private instance (priority := low) tailHasKey [inst : KeyPath rest key valueType visible] :
+    KeyPath ((other, otherType) :: rest) key valueType (decide (other ≠ key) && visible) where
+  findImpl proof env := inst.findImpl (Bool.and_eq_true_iff.mp proof).2 env.2
 
 /-- Policy for a collision between two runtime-provided values. -/
 inductive DynamicMergePolicy where
@@ -360,6 +369,27 @@ def Snapshot.concurrently
     (priority := Task.Priority.default) : BaseIO (Task (Except IO.Error α)) :=
   IO.asTask (snapshot.run action) priority
 
+/-- Run the payload action in the caller's context only after the level gate passes. -/
+def logEventNamedM [Monad m]
+    (site : Provenance)
+    (level : Level)
+    (build : Unit → LoggerT row m (Option Cause × EventFields fieldRow × String)) :
+    LoggerT row m Unit :=
+  fun ctx => do
+    let name := ctx.core.loggerOverride?.getD site.declaration.toString
+    if ← ctx.core.enabled name level then
+      let (cause, eventFields, message) ← build () ctx
+      ctx.core.sink {
+        timestamp := (← ctx.core.now)
+        level
+        logger := name
+        provenance := site
+        message
+        cause
+        context := materializeCanonical ctx.pending ctx.dynamic
+        fields := eventFields.materialize
+      }
+
 /-- Build and emit one event after its level gate accepts it. -/
 def logEventNamed [Monad m]
     (site : Provenance)
@@ -367,39 +397,83 @@ def logEventNamed [Monad m]
     (cause : Thunk (Option Cause))
     (fields : Thunk (EventFields fieldRow))
     (message : Thunk String) : LoggerT row m Unit :=
+  logEventNamedM site level fun _ => pure (cause.get, fields.get, message.get)
+
+-- Runtime observers and core logging callbacks share this thread-local depth.
+-- A discarded operation can have observers of its own, but cannot forward a
+-- cached error to any observer outside it, even one from another runtime.
+private initialize replayDepths : Std.Mutex (Std.HashMap UInt64 Nat) ← Std.Mutex.new {}
+
+structure Internal.ReplayScope where
+  tid : UInt64
+  depth : Nat
+deriving BEq
+
+def Internal.replayScope : BaseIO Internal.ReplayScope := do
+  let tid ← IO.getTID
+  let depth ← replayDepths.atomically do return (← get).getD tid 0
+  return { tid, depth }
+
+/-- Isolate errors consumed by a logging callback from enclosing failure observers.
+Pure carriers have no runtime observers. IO carriers restore the scope on every exit. -/
+class MonadReplayScope (m : Type → Type) where
+  withIsolatedReplays : {α : Type} → m α → m α
+
+export MonadReplayScope (withIsolatedReplays)
+
+instance [Monad m] [MonadLiftT BaseIO m] [MonadFinally m] : MonadReplayScope m where
+  withIsolatedReplays action := do
+    let tid ← IO.getTID
+    replayDepths.atomically (m := BaseIO) do
+      modify fun depths => depths.alter tid fun depth => some (depth.getD 0 + 1)
+    try
+      action
+    finally
+      replayDepths.atomically (m := BaseIO) do
+        modify fun depths => depths.alter tid fun
+          | some (n + 2) => some (n + 1)
+          | _ => none
+
+instance : MonadReplayScope Id := ⟨id⟩
+instance : MonadReplayScope (Except ε) := ⟨id⟩
+instance : MonadReplayScope (EStateM ε σ) := ⟨id⟩
+
+instance (priority := low) [Monad n] [MonadControl m n] [Monad m] [MonadReplayScope m] :
+    MonadReplayScope n where
+  withIsolatedReplays action := controlAt m fun run => withIsolatedReplays (run action)
+
+def Internal.discardLoggingError [Monad m] [MonadExceptOf IO.Error m] [MonadReplayScope m]
+    (action : m Unit) : m Unit :=
+  withIsolatedReplays (tryCatchThe IO.Error action fun _ => pure ())
+
+/-- Observe only a failed result, preserving it even if logging fails. -/
+def logFailureWith [Monad m] [MonadExceptOf IO.Error m] [MonadReplayScope m]
+    (result : Except errorType α)
+    (onError : errorType → LoggerT row m Unit) : LoggerT row m (Except errorType α) :=
   fun ctx => do
-    let name := ctx.core.loggerOverride?.getD site.declaration.toString
-    if ← ctx.core.enabled name level then
-      let eventFields := fields.get
-      ctx.core.sink {
-        timestamp := (← ctx.core.now)
-        level
-        logger := name
-        provenance := site
-        message := message.get
-        cause := cause.get
-        context := materializeCanonical ctx.pending ctx.dynamic
-        fields := eventFields.materialize
-      }
+    if let .error error := result then
+      Internal.discardLoggingError (onError error ctx)
+    pure result
 
 /-- Log the error branch of a result and pass the result through unchanged. -/
-def logFailureNamed [Monad m] [MonadExceptOf IO.Error m] [ToCause errorType]
+def logFailureNamed [Monad m] [MonadExceptOf IO.Error m] [MonadReplayScope m] [ToCause errorType]
     (site : Provenance)
     (level : Level)
     (result : Except errorType α)
     (fields : Thunk (EventFields fieldRow))
-    (message : Thunk String) : LoggerT row m (Except errorType α) := do
-  match result with
-  | .ok _ => pure result
-  | .error error =>
-      try
-        logEventNamed site level
-          (Thunk.mk fun _ => some (toCause error))
-          fields
-          message
-      catch _ =>
-        pure ()
-      pure result
+    (message : Thunk String) : LoggerT row m (Except errorType α) :=
+  logFailureWith result fun error =>
+    logEventNamed site level (Thunk.mk fun _ => some (toCause error)) fields message
+
+/-- Observe a thrown error without letting logging replace it. -/
+def Logger.tapErrorWith
+    (action : Logger row α)
+    (onError : IO.Error → Logger row Unit) : Logger row α := do
+  try
+    action
+  catch error =>
+    Internal.discardLoggingError (onError error)
+    throw error
 
 /-- Log an `IO.Error` from an action and rethrow the original error. Logging
 failure during this path is observational and cannot replace the primary error. -/
@@ -409,18 +483,7 @@ def Logger.tapError
     (fields : Thunk (EventFields fieldRow))
     (message : Thunk String)
     (action : Logger row α) : Logger row α :=
-  fun ctx =>
-    try
-      action ctx
-    catch error =>
-      try
-        logEventNamed site level
-          (Thunk.mk fun _ => some (toCause error))
-          fields
-          message
-          ctx
-      catch _ =>
-        pure ()
-      throw error
+  Logger.tapErrorWith action fun error =>
+    logEventNamed site level (Thunk.mk fun _ => some (toCause error)) fields message
 
 end Loggers

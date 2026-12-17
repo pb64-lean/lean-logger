@@ -1,6 +1,7 @@
 import Std.Sync.Mutex
 import Loggers.Runtime.AsyncAppender
 import Loggers.Runtime.DuplicateSuppression
+import Loggers.Runtime.Lifecycle
 import Loggers.Testkit
 
 open Loggers
@@ -163,6 +164,34 @@ private def testStableKeySelection : IO Unit := do
   expectEq stats.trackedKeys 2 "stable-field tracked keys"
   expectEq stats.admitted 2 "stable-field admissions"
   expectEq stats.suppressed 1 "context and nonallowlisted exclusion"
+  suppressor.close
+
+private def testFloatKeys : IO Unit := do
+  let nan := LogValue.float (Float.ofBits 0x7ff8000000000000)
+  let otherNaN := LogValue.float (Float.ofBits 0xfff8000000000123)
+  let nested (value : LogValue) :=
+    LogValue.obj #[("items", .arr #[.nat 1, .obj #[("value", value)]])]
+  let sample (value : LogValue) := event "sample" (eventFields := [("value", value)])
+  for (left, right) in [(nan, nan), (nested nan, nested nan), (nan, otherNaN),
+      (nested nan, nested otherNaN), (.float (-0.0), .float 0.0),
+      (nested (.float 0.0), nested (.float (-0.0)))] do
+    let (suppressor, _) ← captureSuppressor { stableFields := ["value"] }
+    suppressor.append (sample left)
+    suppressor.append (sample right)
+    let stats ← suppressor.stats
+    expectEq stats.trackedKeys 1 "canonical float key count"
+    expectEq stats.admitted 1 "canonical float key admission"
+    expectEq stats.suppressed 1 "canonical float key suppression"
+    suppressor.close
+  let (suppressor, _) ← captureSuppressor { stableFields := ["value"] }
+  let distinct := [nan, .null, .nat 0, .float 0.0, .float (Float.ofBits 1),
+    .float (Float.ofBits 0x7ff0000000000000), .float (Float.ofBits 0xfff0000000000000),
+    nested nan, nested .null, nested (.float 0.0)]
+  for value in distinct do
+    suppressor.append (sample value)
+  let stats ← suppressor.stats
+  expectEq stats.trackedKeys distinct.length "distinct structured float keys"
+  expectEq stats.suppressed 0 "unrelated values remain distinct"
   suppressor.close
 
 private def testTopLevelKeyDimensions : IO Unit := do
@@ -456,7 +485,7 @@ private def testCloseWaitsForInFlightDelivery : IO Unit := do
   discard <| waitTask closer
   expectEq (← suppressor.stats).phase .closed "in-flight close phase"
 
-private def testCloseSummaryFencesFullAsyncChild : IO Unit := do
+private def testCloseSummaryFencesFullAsyncChild (policy : OverflowPolicy) (filtered : Bool) : IO Unit := do
   let gate ← Gate.new
   let capture ← Capture.new
   let terminal : StartedAppender := {
@@ -466,8 +495,9 @@ private def testCloseSummaryFencesFullAsyncChild : IO Unit := do
       capture.append logged
   }
   let async ← AsyncAppender.start terminal
-    (options := { capacity := 1, overflowPolicy := .block })
-  let suppressor ← DuplicateSuppressor.start async.asStarted (options := {
+    (options := { capacity := 1, overflowPolicy := policy })
+  let child := if filtered then async.asStarted.withFilter (.constant .neutral) else async.asStarted
+  let suppressor ← DuplicateSuppressor.start child (options := {
     allowedPerWindow := 1
     window := Duration.ofNanoseconds 100
     capacity := 1
@@ -476,12 +506,20 @@ private def testCloseSummaryFencesFullAsyncChild : IO Unit := do
   gate.waitEntered
   suppressor.append <| event "second" (timestamp := timestampAt 1)
   suppressor.append <| event "third" (timestamp := timestampAt 2)
+  expectEq (← async.stats).queued 1 "child queue full before close"
   let closer ← IO.asTask suppressor.close .dedicated
+  -- Ordinary admission of a terminal record would block or drop it here.
   waitUntil do
-    pure ((← async.stats).phase == AsyncPhase.closing)
+    let stats ← async.stats
+    pure (stats.phase == .closing || stats.offered > 2)
+  let fenced ← async.stats
   expect (!(← IO.hasFinished closer)) "close crossed a blocked terminal child"
   gate.release
   discard <| waitTask closer
+  expectEq fenced.phase .closing "full child fenced before release"
+  expectEq fenced.queuedTerminal 1 "terminal summary outside ordinary capacity"
+  expectEq fenced.offered 2 "terminal summary bypassed ordinary admission"
+  expectEq fenced.droppedNewest 0 "terminal summary was not dropped"
   expectEq (← messages capture) #[
     "first",
     "duplicate event suppression started",
@@ -553,9 +591,150 @@ private def testFilteredChildSummaryFailure : IO Unit := do
     [{ component := child.name, operation := .append, message := toString failure }]
     "summary append diagnostic"
 
+private def testSequentialSummaryAndCloseFailures : IO Unit := do
+  let reports ← IO.mkRef (#[] : Array Diagnostic)
+  let base := AppenderSpec.custom "sequential" fun _ => pure {
+    append := fun logged => do
+      if field? logged "suppressionPhase" == some (.str "closed") then fail "summary failed"
+    close := fail "close failed"
+  }
+  let suppressed := base.suppressDuplicates { allowedPerWindow := 1 }
+  for spec in [suppressed, suppressed.async] do
+    let runtime ← ({
+      appenders := #[spec]
+      services := { diagnostic := fun d => reports.modify (·.push d) }
+    } : Loggers.LogConfig).start
+    runtime.core.sink (event "first")
+    runtime.core.sink (event "duplicate")
+    let .error (.userError "close failed") ← runtime.close.toBaseIO
+      | fail "the final summary masked the child close failure"
+    expectEq (← reports.swap #[]) #[
+      { component := base.name, operation := .append, message := "summary failed" },
+      { component := base.name, operation := .close, message := "close failed" }
+    ] "sequential summary and child close failures report independently"
+
+private def testSuppressedSummaryReplay : IO Unit := do
+  let reports ← IO.mkRef (#[] : Array Diagnostic)
+  let owner ← ({ diagnostic := fun d => reports.modify (·.push d) } : RuntimeServices).activate
+  let spec := AppenderSpec.custom "cached" fun _ => pure {
+    append := fun _ => pure ()
+    flush := throw IO.Error.unexpectedEof
+  }
+  let cached ← spec.start owner
+  let .error .unexpectedEof ← (owner.withDiagnosticsSuppressed cached.close).toBaseIO
+    | fail "expected a suppressed serialized flush failure"
+  let child : StartedAppender := {
+    name := "sequential"
+    append := fun logged => do
+      if field? logged "suppressionPhase" == some (.str "closed") then cached.flush
+    -- The independent close throws the same error to expose any leaked replay.
+    close := throw IO.Error.unexpectedEof
+  }
+  let suppressor ← DuplicateSuppressor.start child owner
+  suppressor.append (event "first")
+  suppressor.append (event "duplicate")
+  let close := owner.withFailureReporting #[suppressor.asStarted] child.name .close suppressor.close
+  let .error .unexpectedEof ← close.toBaseIO | fail "lost the independent close failure"
+  let stats ← suppressor.stats
+  expectEq stats.childFailures 1 "suppressed summary failure counted"
+  expectEq stats.closeFailures 1 "independent child close failure counted"
+  expectEq (← reports.get)
+    #[{ component := child.name, operation := .close, message := toString IO.Error.unexpectedEof }]
+    "only the independent close failure reports"
+
+private def testForwardedTerminalJoin : IO Unit := do
+  let busy ← Gate.new
+  let hook ← Gate.new
+  let cleanup ← Gate.new
+  let reports ← IO.mkRef (#[] : Array (DiagnosticOperation × String))
+  let owner ← ({ diagnostic := fun d => do
+    reports.modify (·.push (d.operation, d.message))
+    if d.operation == .append then hook.enter
+  } : RuntimeServices).activate
+  let child ← StartedAppender.serialized "sink" {
+    append := fun _ => pure ()
+    close := cleanup.enter *> fail "cleanup failed"
+  }
+  let inner ← AsyncAppender.start child owner
+  let suppressor ← DuplicateSuppressor.start inner.asStarted owner
+  let forwarding : StartedAppender := { name := "forwarding", append := fun _ => busy.enter }
+  let outer ← AsyncAppender.start (forwarding.withTerminalBatch suppressor.closeAfter) owner
+  try
+    expectEq (← outer.offer (event "block")) .admitted "defer forwarded close"
+    busy.waitEntered
+    expect (← inner.requestFailure (IO.userError "fault")) "inner worker rejected failure"
+    hook.waitEntered
+    let closing ← IO.asTask (outer.closeAfter #[event "terminal"]) .dedicated
+    waitUntil do return (← outer.stats).queuedTerminal == 1
+    hook.release
+    cleanup.waitEntered
+    -- The callback cannot finish until the already failing inner worker retires.
+    busy.release
+    waitUntil do return (← suppressor.stats).phase == .closing
+    cleanup.release
+    expectError (waitTask closing) "fault" "forwarded close joined the failed worker"
+    expectEq (← reports.get) #[(.append, "asynchronous worker failed: fault"), (.close, "cleanup failed")]
+      "forwarded terminal close suppressed independent worker cleanup"
+  finally
+    hook.release
+    busy.release
+    cleanup.release
+    discard <| outer.close.toBaseIO
+    discard <| inner.close.toBaseIO
+
+private def testQueuedSummaryHook (forwardEmpty : Bool) : IO Unit := do
+  let hook ← Gate.new
+  let busy ← Gate.new
+  let deferClose ← Gate.new
+  let reports ← IO.mkRef (#[] : Array String)
+  let owner ← ({ diagnostic := fun d => reports.modify (·.push d.message) } : RuntimeServices).activate
+  let report (message : String) := owner.report { component := "sink", operation := .append, message }
+  let inner ← AsyncAppender.start {
+    name := "sink"
+    append := fun logged => if logged.message == "first" then busy.enter else report logged.message
+    close := report "retired"
+  } owner
+  let suppressor ← DuplicateSuppressor.start inner.asStarted owner
+  let forwarding := { suppressor.asStarted with append := fun _ => deferClose.enter }
+  let outer ← AsyncAppender.start
+    (if forwardEmpty then forwarding.withTerminalBatch suppressor.closeAfter else forwarding) owner
+  try
+    suppressor.append (event "first")
+    busy.waitEntered
+    suppressor.append (event "duplicate")
+    discard <| outer.offer (event "block")
+    deferClose.waitEntered
+    let reporting := { owner with diagnostic := fun _ => hook.enter }
+    let task ← IO.asTask (reporting.report {
+      component := "hook", operation := .append, message := "original"
+    }) .dedicated
+    hook.waitEntered
+    let closing ← IO.asTask (if forwardEmpty then outer.close else outer.closeAfter #[event "terminal"])
+      .dedicated
+    waitUntil do return (← outer.stats).phase == .closing
+    hook.release
+    waitTask task
+    -- The summary crosses a second queue after the hook expires, even when
+    -- a custom callback forwarded an empty batch to the suppressor.
+    let count := if forwardEmpty then 1 else 2
+    deferClose.release
+    waitUntil do return (← inner.stats).queuedTerminal == count
+    expect (!(← owner.diagnosticsSuppressed)) "terminal handoff held a hook while joining the child"
+    busy.release
+    waitTask closing
+    expectEq (← inner.stats).terminalDelivered count "summary and any upstream terminal record delivered"
+    expectEq (← reports.get) #["duplicate event suppression started", "retired"]
+      "the earlier queued event and child close keep their own reporting decisions"
+  finally
+    hook.release
+    deferClose.release
+    busy.release
+    outer.close
+
 def runAll : IO Unit := do
   testValidation
   testStableKeySelection
+  testFloatKeys
   testTopLevelKeyDimensions
   testWindowThresholdAndResumption
   testDeterministicLruEviction
@@ -566,10 +745,19 @@ def runAll : IO Unit := do
   testNonrecursiveDiagnostics
   testBlockingAsyncComposition
   testCloseWaitsForInFlightDelivery
-  testCloseSummaryFencesFullAsyncChild
+  testCloseSummaryFencesFullAsyncChild .block false
+  testCloseSummaryFencesFullAsyncChild .dropNewest true
+  testCloseSummaryFencesFullAsyncChild .block true
   testAppenderDecoration
   testFilteredChildClose
   testFilteredChildSummaryFailure
+  testSequentialSummaryAndCloseFailures
+  testSuppressedSummaryReplay
+  testQueuedSummaryHook false
+  testQueuedSummaryHook true
+  testForwardedTerminalJoin
+  expectEq (← Internal.diagnosticLinkCount) 0 "duplicate suppressor suite leaked diagnostic links"
+  expect (← Internal.diagnosticViewsEmpty) "duplicate suppressor suite leaked views or routes"
 
 end Test.DuplicateSuppression
 

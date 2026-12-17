@@ -39,11 +39,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - UTC date patterns support the Lean 4.35 day-period fields (`b` and `B`)
   and generic time-zone name (`v`). Week-based fields retain their ISO
   calendar boundaries.
-- Updated the OpenTelemetry, gRPC, HTTP/2 and TLS archive pins to the
-  December 15 revisions in the optional integration.
+- Refreshed the OpenTelemetry, gRPC, HTTP/2 and TLS archive pins in the
+  optional integration.
 
 ### Fixed
 
+- Typed lookups reject paths that might skip a shadowing binding.
+- Logging macros defer monadic payloads until the level and error checks pass.
+- Async delivery retains diagnostic suppression across worker boundaries.
+  Deferred hook delivery no longer silences earlier independent observers.
+  Large `dropOldest` queues preserve flush fences using constant stack space.
+- Discarded hook, logging, and cleanup errors preserve the reporting decision
+  for a primary failure, even when both errors are identical.
+- JSON numbers round-trip finite binary64 values, including negative zero.
+- Duplicate suppression recognizes repeated NaNs at every nesting depth.
+- Literal pattern schemas always use case-sensitive string membership.
 - OpenTelemetry timestamps outside the OTLP range now use zero. Nested
   attribute conversion skips overwritten values and preserves the order of
   the surviving keys.

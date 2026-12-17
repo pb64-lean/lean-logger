@@ -409,7 +409,9 @@ private def addSchemaChecks
     return ← `(let _ : Nonempty (List String) := ⟨$schema⟩; $body)
   let mut checked := body
   for key in keys.reverse do
-    checked ← `(let _ : ($(quote key) ∈ ($schema : List String)) := (by decide); $checked)
+    -- Fix membership to List.Mem, independently of the caller's instances.
+    checked ← `(let _ : @Membership.mem String (List String) List.instMembership
+                  ($schema : List String) $(quote key) := (by decide); $checked)
   pure checked
 
 private def expandPattern

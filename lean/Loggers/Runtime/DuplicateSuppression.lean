@@ -82,12 +82,43 @@ private inductive CauseDiscriminator where
   | summary (value : String)
 deriving BEq
 
+-- Keep float identity local to suppression. Comparing and hashing the same
+-- canonical bits makes NaN reflexive and preserves equality of signed zeros.
+private inductive StableValue where
+  | null
+  | str (value : String)
+  | int (value : Int)
+  | nat (value : Nat)
+  | float (bits : UInt64)
+  | bool (value : Bool)
+  | arr (values : Array StableValue)
+  | obj (fields : Array (String × StableValue))
+deriving BEq, Hashable
+
+private def stableValue : LogValue → StableValue
+  | .null => .null
+  | .str value => .str value
+  | .int value => .int value
+  | .nat value => .nat value
+  | .float value =>
+      .float (if value.isNaN then 0x7ff8000000000000 else if value == 0 then 0 else value.toBits)
+  | .bool value => .bool value
+  | .arr values => .arr (values.map stableValue)
+  | .obj fields => .obj (fields.map fun entry => (entry.1, stableValue entry.2))
+decreasing_by
+  · decreasing_tactic
+  · rename_i h
+    have := Array.sizeOf_lt_of_mem h
+    cases entry
+    simp_all
+    omega
+
 private structure SuppressionKey where
   logger : String
   provenance : Provenance
   level : Level
   cause : CauseDiscriminator
-  stableFields : List (String × Option LogValue)
+  stableFields : List (String × Option StableValue)
 deriving BEq
 
 private structure SummaryTemplate where
@@ -120,21 +151,23 @@ private structure SuppressionCounters where
   flushFailures : Nat := 0
   closeFailures : Nat := 0
 
-private abbrev CloseResult := Except IO.Error Unit
+private abbrev CloseResult := Except Internal.LifecycleFailure Unit
 
 private structure SuppressionState where
   phase : DuplicateSuppressionPhase := .open
   entries : List Entry := []
   inFlight : Nat := 0
   counters : SuppressionCounters := {}
-  closeFailure? : Option IO.Error := none
+  quiesceStarted : Bool := false
 
 private structure SuppressionShared where
   options : DuplicateSuppressionOptions
   child : StartedAppender
   services : RuntimeServices
+  releaseLinks : BaseIO Unit
   state : Std.Mutex SuppressionState
   deliveriesDrained : IO.Promise Unit
+  quiesceResult : IO.Promise (Option Internal.LifecycleFailure)
   closeResult : IO.Promise CloseResult
 
 /-- A bounded duplicate suppressor that owns one started child appender. -/
@@ -157,7 +190,7 @@ private def suppressionKey
   provenance := event.provenance
   level := event.level
   cause := causeDiscriminator event.cause
-  stableFields := options.stableFields.map fun name => (name, findField? event name)
+  stableFields := options.stableFields.map fun name => (name, (findField? event name).map stableValue)
 }
 
 private def takeEntry
@@ -323,16 +356,6 @@ private def decideEvent (shared : SuppressionShared) (event : LogEvent) : IO Del
     set { next with inFlight := state.inFlight + 1 }
     pure plan
 
-private def report
-    (shared : SuppressionShared)
-    (operation : DiagnosticOperation)
-    (error : IO.Error) : IO Unit :=
-  shared.services.report {
-    component := shared.child.name
-    operation
-    message := toString error
-  }
-
 private def recordChildFailure
     (shared : SuppressionShared)
     (operation : DiagnosticOperation) : IO Unit :=
@@ -352,11 +375,8 @@ private def recordChildFailure
     }
 
 private def attemptAppend (shared : SuppressionShared) (action : IO Unit) : IO Unit := do
-  try
-    action
-  catch error =>
+  if let some _ ← Internal.attemptLifecycle shared.services shared.child .append action then
     recordChildFailure shared .append
-    report shared .append error
 
 private def deliverPlan (shared : SuppressionShared) (plan : DeliveryPlan) : IO Unit := do
   for event in plan.synthetic do
@@ -380,52 +400,33 @@ The `admitted` counter records suppression decisions; an unsuccessful child
 delivery is recorded separately as a child failure. -/
 def DuplicateSuppressor.append
     (suppressor : DuplicateSuppressor)
-    (event : LogEvent) : IO Unit := do
-  let plan ← decideEvent suppressor.shared event
-  try
-    deliverPlan suppressor.shared plan
-  catch error =>
-    releaseDelivery suppressor.shared
-    throw error
-  releaseDelivery suppressor.shared
+    (event : LogEvent) : IO Unit :=
+  let shared := suppressor.shared
+  shared.services.withForwardedSuppression shared.child do
+    let plan ← decideEvent shared event
+    try
+      deliverPlan shared plan
+    finally
+      releaseDelivery shared
 
-private def awaitClose (shared : SuppressionShared) : IO CloseResult := do
+private def awaitClose (shared : SuppressionShared) : IO Unit := do
   match ← IO.wait shared.closeResult.result? with
-  | some result => pure result
-  | none => pure (.error (IO.userError "duplicate suppressor close result was dropped"))
-
-private inductive FlushDisposition where
-  | completed (failure? : Option IO.Error)
-  | awaitClose
-
-private def currentPhase (shared : SuppressionShared) : IO DuplicateSuppressionPhase :=
-  shared.state.atomically do
-    pure (← get).phase
+  | some (.ok ()) => pure ()
+  | some (.error failure) => failure.rethrow shared.services
+  | none => throw <| IO.userError "duplicate suppressor close result was dropped"
 
 /-- Forward a flush while open, or await an in-progress close.
 
 Callers that require append/flush ordering must not invoke them concurrently. -/
-def DuplicateSuppressor.flush (suppressor : DuplicateSuppressor) : IO Unit := do
-  let phase ← currentPhase suppressor.shared
-  let disposition : FlushDisposition ←
-    if phase != DuplicateSuppressionPhase.open then
-      pure FlushDisposition.awaitClose
-    else do
-      let failure? ← do
-        try
-          suppressor.shared.child.flush
-          pure none
-        catch error =>
-          recordChildFailure suppressor.shared .flush
-          pure (some error)
-      pure (FlushDisposition.completed failure?)
-  match disposition with
-  | .completed none => pure ()
-  | .completed (some error) => throw error
-  | .awaitClose =>
-      match ← awaitClose suppressor.shared with
-      | .ok () => pure ()
-      | .error error => throw error
+def DuplicateSuppressor.flush (suppressor : DuplicateSuppressor) : IO Unit :=
+  let shared := suppressor.shared
+  Internal.withLifecycleSuppression shared.services shared.child fun _ => do
+    let phase ← shared.state.atomically do pure (← get).phase
+    if phase != .open then return ← awaitClose shared
+    let failure? ← Internal.attemptWithDisposition shared.services #[shared.child] shared.child.flush
+    if let some failure := failure? then
+      recordChildFailure shared .flush
+      failure.rethrow shared.services
 
 private def beginClose (shared : SuppressionShared) : IO Bool :=
   shared.state.atomically do
@@ -458,8 +459,8 @@ private def closeSummaries (shared : SuppressionShared) : IO (Array LogEvent) :=
 private def completeClose (shared : SuppressionShared) (result : CloseResult) : IO Unit := do
   shared.state.atomically do
     modify fun state => match result with
-      | .ok () => { state with phase := .closed, closeFailure? := none }
-      | .error error => { state with phase := .failed, closeFailure? := some error }
+      | .ok () => { state with phase := .closed }
+      | .error _ => { state with phase := .failed }
   shared.closeResult.resolve result
 
 private def awaitDeliveries (shared : SuppressionShared) : IO Unit := do
@@ -467,39 +468,53 @@ private def awaitDeliveries (shared : SuppressionShared) : IO Unit := do
   | some () => pure ()
   | none => throw <| IO.userError "duplicate suppressor delivery-drain promise was dropped"
 
+-- An outer owner can quiesce us before calling close. Reuse that exact outcome
+-- so close cannot run a second live suppression scope for the same quiescence.
+private def quiesceChild (shared : SuppressionShared) : IO (Option Internal.LifecycleFailure) := do
+  let owner ← shared.state.atomically do
+    modifyGet fun state => (!state.quiesceStarted, { state with quiesceStarted := true })
+  if owner then
+    let failure? ← Internal.attemptWithDisposition shared.services #[shared.child] shared.child.quiesce
+    shared.quiesceResult.resolve failure?
+    return failure?
+  match ← IO.wait shared.quiesceResult.result? with
+  | some failure? => pure failure?
+  | none => pure (some (.ofError (IO.userError "duplicate suppressor quiescence result was dropped")))
+
 private def closeOwner
     (suppressor : DuplicateSuppressor)
-    (upstreamFinalEvents : Array LogEvent) : IO Unit := do
-  let child := suppressor.shared.child
-  let quiesceFailure? ← try
-    child.quiesce
-    pure (none : Option IO.Error)
-  catch error =>
-    pure (some error)
-  awaitDeliveries suppressor.shared
-  let summaries ← closeSummaries suppressor.shared
+    (upstreamFinalEvents : Array LogEvent)
+    (suppression : SuppressionSnapshot) : IO CloseResult := do
+  let shared := suppressor.shared
+  let child := shared.child
+  let quiesceFailure? ← quiesceChild shared
+  awaitDeliveries shared
+  let summaries ← closeSummaries shared
   let finalEvents := summaries ++ upstreamFinalEvents
-  let closeFailure? ← do
-    try
-      if !(← child.tryCloseAfter finalEvents) then
-        for event in finalEvents do
-          attemptAppend suppressor.shared (child.appendTerminal event)
-        child.close
-      pure none
-    catch error =>
-      pure (some error)
+  let closeFailure? ← Internal.attemptWithDisposition shared.services #[child] do
+    if ← Internal.tryCloseAfter child finalEvents suppression (owned := true) then return
+    for event in finalEvents do
+      suppression.withGuards <| shared.services.withForwardedSuppression child <|
+        attemptAppend shared (Internal.appendSequentialChild child event)
+    Internal.closeSequentialChild child
   if quiesceFailure?.isSome || closeFailure?.isSome then
-    recordChildFailure suppressor.shared .close
-  let failure? := match quiesceFailure?, closeFailure? with
-    | none, none => none
-    | some error, none | none, some error => some error
-    | some quiesceError, some closeError =>
-        some <| IO.userError <|
-          s!"duplicate-suppressor child quiescence failed ({quiesceError}) " ++
-          s!"and close failed ({closeError})"
-  completeClose suppressor.shared <| match failure? with
-    | none => .ok ()
-    | some error => .error error
+    recordChildFailure shared .close
+  return Internal.combineShutdownFailures "duplicate-suppressor" quiesceFailure? closeFailure?
+
+private def DuplicateSuppressor.closeWithSnapshot (suppressor : DuplicateSuppressor)
+    (upstreamFinalEvents : Array LogEvent) (initial : SuppressionSnapshot) : IO Unit :=
+  let shared := suppressor.shared
+  Internal.withLifecycleSuppression shared.services shared.child
+      (initial := initial) (terminal := true) fun suppression => do
+    if ← beginClose shared then
+      let result ← try
+          closeOwner suppressor upstreamFinalEvents suppression
+        catch error =>
+          pure (.error (.ofError error))
+        finally
+          shared.releaseLinks
+      completeClose shared result
+    awaitClose shared
 
 /-- Fence new decisions, quiesce blocking child admission, await every selected
 delivery, then hand final summaries to the child's atomic close if available.
@@ -509,15 +524,8 @@ The first close caller owns any supplied terminal records. Concurrent and later
 callers share its exact result. -/
 def DuplicateSuppressor.closeAfter
     (suppressor : DuplicateSuppressor)
-    (upstreamFinalEvents : Array LogEvent) : IO Unit := do
-  if ← beginClose suppressor.shared then
-    try
-      closeOwner suppressor upstreamFinalEvents
-    catch error =>
-      completeClose suppressor.shared (.error error)
-  match ← awaitClose suppressor.shared with
-  | .ok () => pure ()
-  | .error error => throw error
+    (upstreamFinalEvents : Array LogEvent) : IO Unit :=
+  suppressor.closeWithSnapshot upstreamFinalEvents .empty
 
 /-- Close without additional owner-supplied terminal records. -/
 def DuplicateSuppressor.close (suppressor : DuplicateSuppressor) : IO Unit :=
@@ -525,7 +533,10 @@ def DuplicateSuppressor.close (suppressor : DuplicateSuppressor) : IO Unit :=
 
 /-- Propagate owner quiescence without fencing suppression decisions itself. -/
 def DuplicateSuppressor.quiesce (suppressor : DuplicateSuppressor) : IO Unit :=
-  suppressor.shared.child.quiesce
+  let shared := suppressor.shared
+  Internal.withLifecycleSuppression shared.services shared.child fun _ => do
+    if let some failure ← quiesceChild shared then
+      failure.rethrow shared.services
 
 /-- Read a coherent statistics and lifecycle snapshot. -/
 def DuplicateSuppressor.stats
@@ -554,30 +565,21 @@ def DuplicateSuppressor.start
   match options.validate with
   | .error error => throw <| IO.userError (toString error)
   | .ok () => pure ()
-  try
-    let services ← services.activate
+  Internal.startDecorator services child fun services releaseLinks => do
     let shared : SuppressionShared := {
       options
       child
       services
+      releaseLinks
       state := ← Std.Mutex.new ({} : SuppressionState)
       deliveriesDrained := ← IO.Promise.new
+      quiesceResult := ← IO.Promise.new
       closeResult := ← IO.Promise.new
     }
     pure {
       name := child.name
       shared
     }
-  catch error =>
-    try
-      child.close
-    catch closeError =>
-      services.report {
-        component := child.name
-        operation := .close
-        message := toString closeError
-      }
-    throw error
 
 /-- View the suppressor as a standard started appender. -/
 def DuplicateSuppressor.asStarted (suppressor : DuplicateSuppressor) : StartedAppender :=
@@ -587,13 +589,16 @@ def DuplicateSuppressor.asStarted (suppressor : DuplicateSuppressor) : StartedAp
     flush := suppressor.flush
     quiesce := suppressor.quiesce
     close := suppressor.close
-  } : StartedAppender).withTerminalBatch suppressor.closeAfter
+  } : StartedAppender)
+    |> Internal.withTerminalSnapshot suppressor.closeWithSnapshot
+    |> Internal.withRetirement suppressor.shared.releaseLinks
+    |>.withDiagnosticGuards suppressor.shared.services
 
 /-- Decorate an appender specification with bounded duplicate suppression. -/
 def AppenderSpec.suppressDuplicates
     (spec : AppenderSpec)
     (options : DuplicateSuppressionOptions := {}) : AppenderSpec :=
-  (spec.withValidation options.validate).decorate fun services child => do
+  (spec.withValidation options.validate).mapStarted fun services child => do
     return (← DuplicateSuppressor.start child services options).asStarted
 
 end Runtime

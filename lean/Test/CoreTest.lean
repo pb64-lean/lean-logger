@@ -23,10 +23,36 @@ error: Unknown constant `Loggers.HasKey.findImpl`
 #check Loggers.HasKey.findImpl
 
 /--
-error: invalid {...} notation, constructor for `HasKey` is marked as private
+error: invalid {...} notation, constructor for `KeyPath` is marked as private
 -/
 #guard_msgs (error, substring := true) in
 #check ({ findImpl := fun env => env.1 } : HasKey [("identity", Nat)] "identity" Nat)
+
+/--
+error: Unknown constant `Loggers.KeyPath.mk`
+-/
+#guard_msgs (error, substring := true) in
+#check Loggers.KeyPath.mk
+
+/--
+error: Unknown constant `Loggers.KeyPath.findImpl`
+-/
+#guard_msgs (error, substring := true) in
+#check Loggers.KeyPath.findImpl
+
+/--
+error: failed to synthesize instance of type class
+-/
+#guard_msgs (error, substring := true) in
+def readX (k : String) : Logger [(k, Nat), ("x", String)] String :=
+  mdc "x"
+
+/--
+error: failed to synthesize instance of type class
+-/
+#guard_msgs (error, substring := true) in
+def readShadowedField (k : String) (values : EventFields [(k, String), ("x", String)]) : String :=
+  values.get "x"
 
 /--
 error: duplicate event field 'duplicate'
@@ -198,6 +224,18 @@ private def testRebindingAndRestoration : IO Unit := do
       expectEq inner.context [("identity", .nat 17)] "rebound canonical context"
       expectEq outer.context [("identity", .str "outer")] "restored context"
   | other => fail s!"expected two rebinding events, got {other.length}"
+
+private def testFirstVisibleLookup : IO Unit := do
+  let events ← IO.mkRef ([] : List LogEvent)
+  runWith (capturingCore events) <| pushNew "x" "old" do
+    rebindMDC "x" (7 : Nat) do
+      pushNew "y" "unrelated" do
+        let x ← mdc "x"
+        expectEq x (7 : Nat) "first visible typed lookup"
+        expectEq (← mdc? "x") (some (toLogValue x)) "typed and dynamic lookup agree"
+    expectEq (← mdc "x") "old" "outer binding restored"
+  let values := fields! ["x" := "first", "y" := (2 : Nat)]
+  expectEq (values.get "x") "first" "non-head field lookup"
 
 private def sameTypeRebindingProgram : Logger [] Unit :=
   pushNew "identity" "outer" do
@@ -494,6 +532,61 @@ private unsafe def testDisabledLaziness : IO Unit := do
   expectEq (← outerCalls.get) 0 "shadowed context conversion"
   expectEq (← innerCalls.get) 1 "visible context conversion"
 
+private def testMonadicArguments : IO Unit := do
+  let events ← IO.mkRef ([] : List LogEvent)
+  let effects ← IO.mkRef 0
+  let bad : IO String := do
+    effects.modify (· + 1)
+    throw (IO.userError "interpolation failed")
+  let badLevel : IO Level := do
+    discard bad
+    pure .error
+  let actions ← IO.mkRef 0
+  let action : Logger [] Nat := do
+    actions.modify (· + 1)
+    pure 7
+  let core := { capturingCore events with enabled := fun _ lvl => pure (Level.enabledBy .info lvl) }
+  runWith core do
+    log! .debug "{← bad}"
+    log! .debug "disabled" (fields := fields! ["value" := (← bad)])
+    logErr! .debug (← bad) "{← bad}" (fields := fields! ["value" := (← bad)])
+    let ok ← logFailure! (← badLevel) (.ok 7 : Except String Nat) "{← bad}"
+      (fields := fields! ["value" := (← bad)])
+    expect (ok matches .ok 7) "successful result"
+    let failed ← logFailure! .debug (.error "disabled" : Except String Nat) "{← bad}"
+    expect (failed matches .error "disabled") "disabled failed result"
+    let result ← tapError! .error action "{← bad}"
+    expectEq result 7 "successful tapped result"
+    let resultWithFields ← tapError! (← badLevel) action "success"
+      (fields := fields! ["x" := (← bad)])
+    expectEq resultWithFields 7 "successful tapped result with fields"
+  expectEq (← actions.get) 2 "application actions ran exactly once"
+  expectEq (← effects.get) 0 "disabled and successful branches skipped every argument"
+  expectEq (← events.get) [] "disabled and successful branches emitted nothing"
+
+  let failing : Logger [] Unit := throw (IO.userError "primary failure")
+  for level in [Level.debug, Level.error] do
+    match ← (runWith core do tapError! level failing "{← bad}").toBaseIO with
+    | .ok _ => fail "tapped action lost its error"
+    | .error error => expectEq (toString error) "primary failure" "tapped interpolation error"
+  expectEq (← effects.get) 1 "only an enabled failure runs the interpolation"
+  let failed ← runWith core do
+    logFailure! .error (.error "original" : Except String Nat) "{← bad}"
+  expect (failed matches .error "original") "preserve result on interpolation error"
+  expectEq (← effects.get) 2 "enabled failure helper runs interpolation once"
+
+  let step (value : String) : IO String := do
+    effects.modify (· + 1)
+    pure value
+  runWith core <| pushNew "id" "visible" do
+    logErr! .warn (← step "cause") "{← step "enabled"} {← mdc "id"}"
+      (fields := fields! ["value" := (← step "field")])
+  let logged ← onlyEvent (← events.get)
+  expectEq logged.message "enabled visible" "enabled interpolation sees the active context"
+  expectEq (logged.cause.map (·.summary)) (some "cause") "monadic cause"
+  expectEq logged.fields [("value", .str "field")] "monadic field"
+  expectEq (← effects.get) 5 "enabled arguments evaluated exactly once"
+
 private def failureProgram : Logger [] (Except String Nat × Except String Nat) := do
   let failed ← logFailure! .warn (.error "bad" : Except String Nat) "operation failed"
     (fields := fields! ["attempt" := (3 : Nat)])
@@ -522,6 +615,19 @@ private def testFailureLoggingIsObservational : IO Unit := do
   match result with
   | .error "original" => pure ()
   | _ => fail "failure helper did not preserve the original result"
+
+  let pureCore : CoreCtx (ExceptT IO.Error (StateM Nat)) := {
+    enabled := fun _ _ => pure true
+    now := pure 0
+    sink := fun _ => do
+      modify (· + 1)
+      throw IO.Error.unexpectedEof
+    close := pure ()
+  }
+  let program := runWith pureCore <|
+    logFailure! .error (.error "original" : Except String Nat) "failed"
+  let (.ok (.error "original"), 1) := program.run 0
+    | fail "pure failure logging must preserve both the original result and sink effects"
 
 private def testTapErrorPreservesPrimary : IO Unit := do
   let core : CoreCtx IO :=
@@ -574,6 +680,7 @@ unsafe def runAll : IO Unit := do
   testExceptTCarrier
   testRedactionAndFieldLookup
   testRebindingAndRestoration
+  testFirstVisibleLookup
   testSameTypeRebinding
   testExceptionRestoration
   testDynamicPrecedenceAndHiding
@@ -584,6 +691,7 @@ unsafe def runAll : IO Unit := do
   testContextUtilities
   testSelectiveLookup
   testDisabledLaziness
+  testMonadicArguments
   testFailureHelpers
   testFailureLoggingIsObservational
   testTapErrorPreservesPrimary

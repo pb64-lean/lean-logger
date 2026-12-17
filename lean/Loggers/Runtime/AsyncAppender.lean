@@ -105,29 +105,34 @@ private structure Counters where
   flushFailures : Nat := 0
   closeFailures : Nat := 0
 
-private abbrev BarrierResult := Except IO.Error Unit
+-- Close and late flush callers can receive a failure from an earlier quiescence.
+private abbrev BarrierResult := Except Internal.LifecycleFailure Unit
 
 private inductive WorkItem where
-  | event (event : LogEvent)
-  | flush (result : IO.Promise BarrierResult)
+  | event (event : LogEvent) (suppression : SuppressionSnapshot)
+  | flush (result : IO.Promise BarrierResult) (suppression : SuppressionSnapshot)
   | failure (error : IO.Error)
+
+private structure TerminalBatch where
+  events : Array LogEvent := #[]
+  suppression : SuppressionSnapshot := .empty
 
 private structure AsyncState where
   phase : AsyncPhase := .open
   quiescing : Bool := false
   quiesceStarted : Bool := false
   quiesceComplete : Bool := false
-  quiesceFailure? : Option IO.Error := none
+  quiesceFailure? : Option Internal.LifecycleFailure := none
   queue : Std.Queue WorkItem := Std.Queue.empty
   queuedEvents : Nat := 0
-  terminalEvents : Array LogEvent := #[]
+  terminalBatch : TerminalBatch := {}
   counters : Counters := {}
-  failure? : Option IO.Error := none
 
 private structure AsyncShared where
   options : AsyncOptions
   child : StartedAppender
   services : RuntimeServices
+  releaseLinks : BaseIO Unit
   state : Std.Mutex AsyncState
   workAvailable : Std.Condvar
   spaceAvailable : Std.Condvar
@@ -140,35 +145,25 @@ structure AsyncAppender where
   private worker : Task (Except IO.Error Unit)
   private flushLock : Std.Mutex Unit
 
-private def report
-    (shared : AsyncShared)
-    (operation : DiagnosticOperation)
-    (message : String) : IO Unit :=
-  shared.services.report {
+private def reportAppendFailure (shared : AsyncShared) (message : String) : IO Unit :=
+  shared.services.reportFor #[shared.child] {
     component := shared.child.name
-    operation
+    operation := .append
     message
   }
 
 private def awaitBarrier (promise : IO.Promise BarrierResult) : IO BarrierResult := do
   match ← IO.wait promise.result? with
   | some result => pure result
-  | none => pure (.error (IO.userError "asynchronous appender barrier was dropped"))
+  | none => pure (.error (.ofError (IO.userError "asynchronous appender barrier was dropped")))
 
-private def attemptIO (action : IO Unit) : IO (Option IO.Error) := do
-  try
-    action
-    pure none
-  catch error =>
-    pure (some error)
-
-private def awaitQuiescenceFailure (shared : AsyncShared) : IO (Option IO.Error) :=
+private def awaitQuiescenceFailure (shared : AsyncShared) : IO (Option Internal.LifecycleFailure) :=
   shared.state.atomically do
     shared.workAvailable.waitUntil shared.state do
       pure (← get).quiesceComplete
     pure (← get).quiesceFailure?
 
-private def quiesceShared (shared : AsyncShared) : IO Unit := do
+private def startQuiescence (shared : AsyncShared) : IO Unit := do
   let ownsQuiescence ← shared.state.atomically do
     let state ← get
     if state.quiesceComplete || state.quiesceStarted then
@@ -183,35 +178,34 @@ private def quiesceShared (shared : AsyncShared) : IO Unit := do
       liftM shared.spaceAvailable.notifyAll
       pure true
   if ownsQuiescence then
-    let failure? ← attemptIO shared.child.quiesce
+    let failure? ← Internal.attemptWithDisposition shared.services #[shared.child] shared.child.quiesce
     shared.state.atomically do
       modify fun state => {
         state with quiesceComplete := true, quiesceFailure? := failure?
       }
       liftM shared.workAvailable.notifyAll
-  match ← awaitQuiescenceFailure shared with
-  | none => pure ()
-  | some error => throw error
+
+private def quiesceShared (shared : AsyncShared) : IO Unit := do
+  startQuiescence shared
+  if let some failure ← awaitQuiescenceFailure shared then
+    failure.rethrow shared.services
 
 private def queueFromList (items : List WorkItem) : Std.Queue WorkItem :=
   items.foldl (fun queue item => queue.enqueue item) Std.Queue.empty
 
 private def dropOldestUnfencedEvent
-    (queue : Std.Queue WorkItem) : Option (Std.Queue WorkItem) :=
-  let rec remove (remaining : List WorkItem) : Bool × Option (List WorkItem) :=
-    match remaining with
-    | [] => (false, none)
-    | item :: rest =>
-        let (barrierAfter, removed?) := remove rest
-        match item with
-        | .flush _ | .failure _ =>
-            (true, removed?.map (item :: ·))
-        | .event _ =>
-            if barrierAfter then
-              (true, removed?.map (item :: ·))
-            else
-              (false, some rest)
-  (remove queue.toArray.toList).2.map queueFromList
+    (queue : Std.Queue WorkItem) : Option (Std.Queue WorkItem) := Id.run do
+  let items := queue.toArray
+  -- Only the suffix after the last barrier is eligible. Its first item,
+  -- if present, is the oldest evictable event.
+  let mut first := 0
+  for h : i in [:items.size] do
+    match items[i] with
+    | .event .. => pure ()
+    | .flush .. | .failure _ => first := i + 1
+  if h : first < items.size then
+    return some { dList := (items.eraseIdx first h).toList }
+  return none
 
 private def rejectAdmission (phase : AsyncPhase) : Std.AtomicT AsyncState IO Admission := do
   modify fun state => {
@@ -225,13 +219,20 @@ private def rejectQuiesced : Std.AtomicT AsyncState IO Admission := do
   }
   pure .quiesced
 
+private def AsyncShared.suppressionSnapshot (shared : AsyncShared)
+    (initial : SuppressionSnapshot := .empty) : IO SuppressionSnapshot :=
+  shared.services.captureSuppression shared.child initial
+
 private def enqueueEvent
     (shared : AsyncShared)
     (event : LogEvent)
+    (suppression : SuppressionSnapshot)
     (admission : Admission := .admitted) : Std.AtomicT AsyncState IO Admission := do
+  -- A hook can start or finish while the offer waits for space.
+  let suppression ← shared.suppressionSnapshot suppression
   modify fun state => {
     state with
-    queue := state.queue.enqueue (.event event)
+    queue := state.queue.enqueue (.event event suppression)
     queuedEvents := state.queuedEvents + 1
     counters := { state.counters with admitted := state.counters.admitted + 1 }
   }
@@ -241,7 +242,8 @@ private def enqueueEvent
 private def offerWithOwnership
     (appender : AsyncAppender)
     (event : LogEvent)
-    (alreadyOwned : Bool) : IO Admission :=
+    (alreadyOwned : Bool) : IO Admission := do
+  let suppression ← appender.shared.suppressionSnapshot
   appender.shared.state.atomically do
     modify fun state => {
       state with counters := { state.counters with offered := state.counters.offered + 1 }
@@ -265,10 +267,10 @@ private def offerWithOwnership
           else if state.quiescing && !alreadyOwned then
             rejectQuiesced
           else
-            enqueueEvent appender.shared event
+            enqueueEvent appender.shared event suppression
       | .dropNewest =>
           if initial.queuedEvents < appender.shared.options.capacity then
-            enqueueEvent appender.shared event
+            enqueueEvent appender.shared event suppression
           else
             modify fun state => {
               state with counters := {
@@ -278,7 +280,7 @@ private def offerWithOwnership
             pure .droppedNewest
       | .dropOldest =>
           if initial.queuedEvents < appender.shared.options.capacity then
-            enqueueEvent appender.shared event
+            enqueueEvent appender.shared event suppression
           else
             match dropOldestUnfencedEvent initial.queue with
             | none =>
@@ -298,7 +300,7 @@ private def offerWithOwnership
                     droppedOldest := initial.counters.droppedOldest + 1
                   }
                 }
-                enqueueEvent appender.shared event .admittedAfterDropOldest
+                enqueueEvent appender.shared event suppression .admittedAfterDropOldest
 
 /-- Offer one event and report whether ownership transferred to the worker.
 
@@ -306,10 +308,7 @@ Owner quiescence rejects ordinary offers, including ones blocked for capacity.
 Appender decorators use a separate retained path for events whose ownership was
 already transferred before the enclosing lifecycle fence. -/
 def AsyncAppender.offer (appender : AsyncAppender) (event : LogEvent) : IO Admission :=
-  offerWithOwnership appender event false
-
-private def offerRetained (appender : AsyncAppender) (event : LogEvent) : IO Admission :=
-  offerWithOwnership appender event true
+  appender.shared.services.withOperationGuards (offerWithOwnership appender event false)
 
 private def takeWork (shared : AsyncShared) : IO (Option WorkItem) :=
   shared.state.atomically do
@@ -322,7 +321,7 @@ private def takeWork (shared : AsyncShared) : IO (Option WorkItem) :=
     let state ← get
     match state.queue.dequeue? with
     | some (item, remaining) =>
-        let removesEvent := item matches .event _
+        let removesEvent := item matches .event ..
         set {
           state with
           queue := remaining
@@ -374,22 +373,26 @@ private def recordCloseFailure (shared : AsyncShared) : IO Unit :=
 private def processEvent
     (shared : AsyncShared)
     (event : LogEvent) : IO Unit := do
-  try
-    shared.child.append event
-    recordDelivery shared
-  catch error =>
-    recordAppendFailure shared
-    report shared .append (toString error)
+  let child := shared.child
+  let failure? ← Internal.attemptLifecycle shared.services child .append (child.append event)
+  if failure?.isSome then recordAppendFailure shared else recordDelivery shared
 
 private def processWork (shared : AsyncShared) : WorkItem → IO Unit
-  | .event event => processEvent shared event
-  | .flush result => do
-      let failure? ← attemptIO shared.child.flush
+  | .event event suppression =>
+      -- Forward claims that began after admission as well as the event's own.
+      suppression.withGuards <|
+        shared.services.withForwardedSuppression shared.child (processEvent shared event)
+  | .flush result suppression => do
+      -- A child flush can join a failing worker. The observer links the
+      -- child without keeping that worker's diagnostic hook alive.
+      let suppression ← Internal.captureLifecycleSuppression shared.services shared.child suppression
+      let failure? ← suppression.withExplicitSuppression <|
+        Internal.attemptWithDisposition shared.services #[shared.child] shared.child.flush
       match failure? with
       | none => result.resolve (.ok ())
-      | some error =>
+      | some failure =>
           recordFlushFailure shared
-          result.resolve (.error error)
+          result.resolve (.error failure)
   | .failure error => throw error
 
 private def finish
@@ -397,35 +400,35 @@ private def finish
     (result : BarrierResult) : IO Unit := do
   shared.state.atomically do
     modify fun state => match result with
-      | .ok () => { state with phase := .closed, failure? := none }
-      | .error error => { state with phase := .failed, failure? := some error }
+      | .ok () => { state with phase := .closed }
+      | .error _ => { state with phase := .failed }
     liftM shared.spaceAvailable.notifyAll
     liftM shared.workAvailable.notifyAll
-  shared.closeResult.resolve result
 
-private def shutdownChild (shared : AsyncShared) : IO Unit := do
+private def AsyncShared.retireChild (shared : AsyncShared) (batch : TerminalBatch) : IO Unit :=
+  shared.services.closeAfterFor shared.child batch.events batch.suppression
+
+private def closeChild (shared : AsyncShared) (batch : TerminalBatch) :
+    IO (Option Internal.LifecycleFailure) :=
+  batch.suppression.withExplicitSuppression <|
+    Internal.attemptWithDisposition shared.services #[shared.child] (shared.retireChild batch)
+
+private def shutdownChild (shared : AsyncShared) : IO BarrierResult := do
   let quiesceFailure? ← awaitQuiescenceFailure shared
-  let terminalEvents ← shared.state.atomically do
+  let batch ← shared.state.atomically do
     let state ← get
-    set { state with terminalEvents := #[] }
-    pure state.terminalEvents
-  let closeFailure? ← attemptIO (shared.child.closeAfter terminalEvents)
+    set { state with terminalBatch := {} }
+    pure state.terminalBatch
+  let closeFailure? ← closeChild shared batch
   if quiesceFailure?.isSome || closeFailure?.isSome then
     recordCloseFailure shared
   if closeFailure?.isNone then
-    recordTerminalDelivery shared terminalEvents.size
-  let failure? := match quiesceFailure?, closeFailure? with
-    | none, none => none
-    | some error, none | none, some error => some error
-    | some quiesceError, some closeError =>
-        some <| IO.userError <|
-          s!"asynchronous child quiescence failed ({quiesceError}) " ++
-          s!"and close failed ({closeError})"
-  match failure? with
-  | none => finish shared (.ok ())
-  | some error => finish shared (.error error)
+    recordTerminalDelivery shared batch.events.size
+  let result := Internal.combineShutdownFailures "asynchronous" quiesceFailure? closeFailure?
+  finish shared result
+  return result
 
-private def workerLoop (shared : AsyncShared) : IO Unit := do
+private def workerLoop (shared : AsyncShared) : IO BarrierResult := do
   let mut running := true
   while running do
     match ← takeWork shared with
@@ -436,12 +439,12 @@ private def workerLoop (shared : AsyncShared) : IO Unit := do
 
 private def queuedBarriers (queue : Std.Queue WorkItem) : List (IO.Promise BarrierResult) :=
   queue.toArray.toList.filterMap fun
-    | .event _ => none
-    | .flush result => some result
+    | .event .. => none
+    | .flush result _ => some result
     | .failure _ => none
 
-private def failWorker (shared : AsyncShared) (error : IO.Error) : IO Unit := do
-  let (barriers, terminalEvents) ← shared.state.atomically do
+private def failWorker (shared : AsyncShared) (error : IO.Error) : IO BarrierResult := do
+  let (barriers, batch) ← shared.state.atomically do
     let state ← get
     let barriers := queuedBarriers state.queue
     set {
@@ -449,37 +452,45 @@ private def failWorker (shared : AsyncShared) (error : IO.Error) : IO Unit := do
       phase := .failed
       queue := Std.Queue.empty
       queuedEvents := 0
-      terminalEvents := #[]
+      terminalBatch := {}
       counters := {
         state.counters with
         discardedOnFailure :=
           state.counters.discardedOnFailure + state.queuedEvents
       }
-      failure? := some error
     }
     liftM shared.spaceAvailable.notifyAll
     liftM shared.workAvailable.notifyAll
-    pure (barriers, state.terminalEvents)
+    pure (barriers, state.terminalBatch)
+  -- Suppression can begin while the failure request waits behind in-flight work.
+  let suppression ← Internal.captureLifecycleSuppression shared.services shared.child
+    batch.suppression (terminal := true)
+  let failure := Internal.workerFailure shared.services shared.child error suppression
+  let result : BarrierResult := .error failure
   for barrier in barriers do
-    barrier.resolve (.error error)
-  report shared .append s!"asynchronous worker failed: {error}"
-  let quiesceFailure? ← attemptIO (quiesceShared shared)
-  if let some quiesceError := quiesceFailure? then
-    report shared .close (toString quiesceError)
-  let closeFailure? ← attemptIO (shared.child.closeAfter terminalEvents)
-  if let some closeError := closeFailure? then
-    report shared .close (toString closeError)
-  if quiesceFailure?.isSome || closeFailure?.isSome then
-    recordCloseFailure shared
-  if closeFailure?.isNone then
-    recordTerminalDelivery shared terminalEvents.size
-  shared.closeResult.resolve (.error error)
+    barrier.resolve result
+  suppression.withExplicitSuppression do
+    if suppression.isEmpty then
+      reportAppendFailure shared s!"asynchronous worker failed: {error}"
+    let retire (action : IO Unit) :=
+      Internal.attemptLifecycle shared.services shared.child .close action
+    let quiesceFailure? ← retire (quiesceShared shared)
+    let closeFailure? ← retire (shared.retireChild batch)
+    if quiesceFailure?.isSome || closeFailure?.isSome then
+      recordCloseFailure shared
+    if closeFailure?.isNone then
+      recordTerminalDelivery shared batch.events.size
+  return result
 
 private def supervisedWorker (shared : AsyncShared) : IO Unit := do
-  try
-    workerLoop shared
-  catch error =>
-    failWorker shared error
+  -- The worker owns retirement even on a supervised failure with no close caller.
+  let result ← try
+      workerLoop shared
+    catch error =>
+      failWorker shared error
+    finally
+      shared.releaseLinks
+  shared.closeResult.resolve result
 
 /-- Start a bounded worker that takes exclusive lifecycle ownership of `child`
 after options validate. Acquisition failure retires the child before returning. -/
@@ -490,12 +501,12 @@ def AsyncAppender.start
   match options.validate with
   | .error error => throw <| IO.userError (toString error)
   | .ok () => pure ()
-  try
-    let services ← services.activate
+  Internal.startDecorator services child fun services releaseLinks => do
     let shared : AsyncShared := {
       options
       child
       services
+      releaseLinks
       state := ← Std.Mutex.new ({} : AsyncState)
       workAvailable := ← Std.Condvar.new
       spaceAvailable := ← Std.Condvar.new
@@ -509,25 +520,19 @@ def AsyncAppender.start
       worker
       flushLock
     }
-  catch error =>
-    if let some closeError ← attemptIO child.close then
-      services.report {
-        component := child.name
-        operation := .close
-        message := toString closeError
-      }
-    throw error
 
-private def enqueueFlushBarrier (appender : AsyncAppender) : IO (IO.Promise BarrierResult) :=
-  appender.shared.state.atomically do
+private def enqueueFlushBarrier (shared : AsyncShared)
+    (suppression : SuppressionSnapshot) : IO (IO.Promise BarrierResult) :=
+  shared.state.atomically do
     let state ← get
     if state.phase == .open then
       let result ← IO.Promise.new
-      set { state with queue := state.queue.enqueue (.flush result) }
-      liftM appender.shared.workAvailable.notifyOne
+      let suppression ← Internal.captureLifecycleSuppression shared.services shared.child suppression
+      set { state with queue := state.queue.enqueue (.flush result suppression) }
+      liftM shared.workAvailable.notifyOne
       pure result
     else
-      pure appender.shared.closeResult
+      pure shared.closeResult
 
 /-- Process retained queue entries ordered before this barrier, then flush the child.
 
@@ -535,42 +540,50 @@ Under `dropOldest`, an event admitted earlier but evicted before processing is
 not covered by this guarantee. Concurrent producers require external
 synchronization when a global admission barrier is needed. -/
 def AsyncAppender.flush (appender : AsyncAppender) : IO Unit :=
-  appender.flushLock.atomically do
-    let result ← liftM (awaitBarrier (← enqueueFlushBarrier appender))
-    match result with
-    | .ok () => pure ()
-    | .error error => throw error
+  Internal.withLifecycleSuppression appender.shared.services appender.shared.child fun suppression => do
+    let result ← appender.flushLock.atomically do
+      let barrier ← enqueueFlushBarrier appender.shared suppression
+      liftM (awaitBarrier barrier)
+    if let .error failure := result then
+      failure.rethrow appender.shared.services
 
 private def requestClose
-    (appender : AsyncAppender)
-    (finalEvents : Array LogEvent) : IO Bool :=
-  appender.shared.state.atomically do
+    (shared : AsyncShared)
+    (finalEvents : Array LogEvent)
+    (suppression : SuppressionSnapshot) : IO Bool :=
+  shared.state.atomically do
     let state ← get
     if state.phase == .open then
+      let suppression ← shared.suppressionSnapshot suppression
       set {
         state with
         phase := .closing
         quiescing := true
-        terminalEvents := finalEvents
+        terminalBatch := { events := finalEvents, suppression }
         counters := {
           state.counters with
           terminalAdmitted := state.counters.terminalAdmitted + finalEvents.size
         }
       }
-      liftM appender.shared.spaceAvailable.notifyAll
-      liftM appender.shared.workAvailable.notifyAll
+      liftM shared.spaceAvailable.notifyAll
+      liftM shared.workAvailable.notifyAll
       pure true
     else
       pure false
 
-private def beginFailure (appender : AsyncAppender) (error : IO.Error) : IO Bool :=
+private def beginFailure (appender : AsyncAppender) (error : IO.Error)
+    (suppression : SuppressionSnapshot) : IO Bool :=
   appender.shared.state.atomically do
     let state ← get
     if state.phase == .open then
+      -- Failure owns the same terminal handoff as close, with no final events.
+      let suppression ← Internal.captureLifecycleSuppression appender.shared.services
+        appender.shared.child suppression (terminal := true)
       set {
         state with
         phase := .closing
         quiescing := true
+        terminalBatch := { suppression }
         queue := queueFromList (.failure error :: state.queue.toArray.toList)
       }
       liftM appender.shared.spaceAvailable.notifyAll
@@ -584,8 +597,9 @@ private def beginFailure (appender : AsyncAppender) (error : IO.Error) : IO Bool
 Ordinary direct offers are rejected after this operation. Events already owned
 by an enclosing appender or runtime retain their drain path through the started
 appender view. -/
-def AsyncAppender.quiesce (appender : AsyncAppender) : IO Unit := do
-  quiesceShared appender.shared
+def AsyncAppender.quiesce (appender : AsyncAppender) : IO Unit :=
+  Internal.withLifecycleSuppression appender.shared.services appender.shared.child fun _ =>
+    quiesceShared appender.shared
 
 /-- Request a supervised terminal worker failure.
 
@@ -596,11 +610,27 @@ resulting failure is replayed by `flush` and `close`. This explicit seam is also
 useful for deterministic supervisor tests. -/
 def AsyncAppender.requestFailure
     (appender : AsyncAppender)
-    (error : IO.Error) : IO Bool := do
-  let ownsFailure ← beginFailure appender error
-  if ownsFailure then
-    appender.quiesce
-  pure ownsFailure
+    (error : IO.Error) : IO Bool :=
+  Internal.withLifecycleSuppression appender.shared.services appender.shared.child
+      (terminal := true) fun suppression => do
+    let ownsFailure ← beginFailure appender error suppression
+    if ownsFailure then
+      quiesceShared appender.shared
+    pure ownsFailure
+
+private def AsyncAppender.closeWithSnapshot (appender : AsyncAppender)
+    (finalEvents : Array LogEvent) (initial : SuppressionSnapshot) : IO Unit :=
+  Internal.withLifecycleSuppression appender.shared.services appender.shared.child
+      (initial := initial) (terminal := true) fun suppression => do
+    if ← requestClose appender.shared finalEvents suppression then
+      -- The worker combines both outcomes before the caller replays any failure.
+      startQuiescence appender.shared
+    let closeResult ← awaitBarrier appender.shared.closeResult
+    let workerResult ← IO.wait appender.worker
+    match closeResult, workerResult with
+    | .error failure, _ => failure.rethrow appender.shared.services
+    | .ok (), .error error => (Internal.LifecycleFailure.ofError error).rethrow appender.shared.services
+    | .ok (), .ok () => pure ()
 
 /-- Atomically fence ordinary admission, retain an owner-only terminal batch,
 drain normal work, retire the child with that batch, and join the exact worker.
@@ -610,15 +640,8 @@ Passing them through the child's terminal lifecycle operation also composes
 without blocking when asynchronous appenders are nested. -/
 def AsyncAppender.closeAfter
     (appender : AsyncAppender)
-    (finalEvents : Array LogEvent) : IO Unit := do
-  if ← requestClose appender finalEvents then
-    discard <| attemptIO appender.quiesce
-  let closeResult ← awaitBarrier appender.shared.closeResult
-  let workerResult ← IO.wait appender.worker
-  match closeResult, workerResult with
-  | .ok (), .ok () => pure ()
-  | .error error, _ => throw error
-  | .ok (), .error error => throw error
+    (finalEvents : Array LogEvent) : IO Unit :=
+  appender.closeWithSnapshot finalEvents .empty
 
 /-- Fence admission, drain queued events, retire the child, and join the exact worker. -/
 def AsyncAppender.close (appender : AsyncAppender) : IO Unit :=
@@ -632,7 +655,7 @@ def AsyncAppender.stats (appender : AsyncAppender) : IO AsyncStats :=
       phase := state.phase
       quiescing := state.quiescing
       queued := state.queuedEvents
-      queuedTerminal := state.terminalEvents.size
+      queuedTerminal := state.terminalBatch.events.size
       pendingFlushes := (queuedBarriers state.queue).length
       offered := state.counters.offered
       admitted := state.counters.admitted
@@ -653,23 +676,35 @@ private def admissionFailure (name : String) : Admission → Option IO.Error
   | .quiesced => some <| IO.userError s!"asynchronous appender {name} rejected an ordinary event while quiescing"
   | .admitted | .droppedNewest | .admittedAfterDropOldest => none
 
+private def appendWithOwnership (appender : AsyncAppender) (alreadyOwned : Bool)
+    (event : LogEvent) : IO Unit := do
+  let admission ← offerWithOwnership appender event alreadyOwned
+  if let some error := admissionFailure appender.name admission then throw error
+
+/-- Offer an ordinary event, throwing on quiescence or closed admission.
+Use `offer` to distinguish overflow drops from successful admission. -/
+def AsyncAppender.append (appender : AsyncAppender) (event : LogEvent) : IO Unit :=
+  appender.shared.services.withForwardedSuppression appender.shared.child <|
+    appendWithOwnership appender false event
+
 /-- View the asynchronous handle as a standard started appender. -/
 def AsyncAppender.asStarted (appender : AsyncAppender) : StartedAppender :=
   ({
     name := appender.name
-    append := fun event => do
-      if let some error := admissionFailure appender.name (← offerRetained appender event) then
-        throw error
+    append := appendWithOwnership appender true
     flush := appender.flush
     quiesce := appender.quiesce
     close := appender.close
-  } : StartedAppender).withTerminalBatch appender.closeAfter
+  } : StartedAppender)
+    |> Internal.withTerminalSnapshot appender.closeWithSnapshot
+    |> Internal.withRetirement appender.shared.releaseLinks
+    |>.withDiagnosticGuards appender.shared.services
 
 /-- Decorate an appender specification with bounded asynchronous delivery. -/
 def AppenderSpec.async
     (spec : AppenderSpec)
     (options : AsyncOptions := {}) : AppenderSpec :=
-  (spec.withValidation options.validate).decorate fun services child => do
+  (spec.withValidation options.validate).mapStarted fun services child => do
     return (← AsyncAppender.start child services options).asStarted
 
 end Runtime
