@@ -26,7 +26,12 @@ lean_library(
         "Format/Text.lean",
     ],
     strip_module_prefix = "lean",
-    deps = [":core"],
+    deps = [
+        ":core",
+        "@lean_common_utils//lean/CommonUtils/Codecs/Json:string",
+        "@lean_common_utils//lean/CommonUtils/Digits:core",
+        "@lean_common_utils//lean/CommonUtils/Time:rfc3339",
+    ],
 )
 
 lean_library(
@@ -44,6 +49,7 @@ lean_library(
     deps = [
         ":core",
         ":format",
+        "@lean_common_utils//lean/CommonUtils/Collections:lru",
     ],
 )
 

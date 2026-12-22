@@ -363,3 +363,6 @@ umbrella library.
 A dependency-mode root can use the module coordinate `lean-logger` and target
 `@lean-logger//:lean_logger`. Until a registry release exists, pin the module to
 an immutable authenticated source revision in the consuming root.
+Include the `rules_lean` and `lean-common-utils` archive overrides from the
+[downstream example](integration/downstream/MODULE.bazel). Bazel applies
+overrides only from the root module.

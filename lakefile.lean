@@ -13,6 +13,9 @@ package «lean-logger» where
   description := "Typed structured application logging for Lean 4"
   keywords := #["logging", "structured-logging", "mdc"]
 
+require «lean-common-utils» from git
+  "https://github.com/pb64-lean/lean-common-utils.git" @ "1127e3438dcabe2920224714008a75466d5ea123"
+
 @[default_target]
 lean_lib «Loggers» where
   srcDir := "lean"

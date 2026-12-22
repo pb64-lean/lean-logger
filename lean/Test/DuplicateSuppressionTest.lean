@@ -166,7 +166,7 @@ private def testStableKeySelection : IO Unit := do
   expectEq stats.suppressed 1 "context and nonallowlisted exclusion"
   suppressor.close
 
-private def testFloatKeys : IO Unit := do
+private def testStructuredKeys : IO Unit := do
   let nan := LogValue.float (Float.ofBits 0x7ff8000000000000)
   let otherNaN := LogValue.float (Float.ofBits 0xfff8000000000123)
   let nested (value : LogValue) :=
@@ -186,11 +186,13 @@ private def testFloatKeys : IO Unit := do
   let (suppressor, _) ← captureSuppressor { stableFields := ["value"] }
   let distinct := [nan, .null, .nat 0, .float 0.0, .float (Float.ofBits 1),
     .float (Float.ofBits 0x7ff0000000000000), .float (Float.ofBits 0xfff0000000000000),
-    nested nan, nested .null, nested (.float 0.0)]
+    nested nan, nested .null, nested (.float 0.0), .arr #[], .obj #[],
+    .arr #[.arr #[], .nat 1], .arr #[.arr #[.nat 1]],
+    .obj #[("a", .null), ("b", .null)], .obj #[("b", .null), ("a", .null)]]
   for value in distinct do
     suppressor.append (sample value)
   let stats ← suppressor.stats
-  expectEq stats.trackedKeys distinct.length "distinct structured float keys"
+  expectEq stats.trackedKeys distinct.length "distinct structured keys"
   expectEq stats.suppressed 0 "unrelated values remain distinct"
   suppressor.close
 
@@ -282,6 +284,33 @@ private def testDeterministicLruEviction : IO Unit := do
   expectEq stats.evictions 2 "LRU eviction count"
   expectEq stats.summaries 1 "eviction summary counter"
   suppressor.close
+
+private def testRecencyAcrossWindows : IO Unit := do
+  let (suppressor, capture) ← captureSuppressor {
+    window := Duration.ofNanoseconds 10
+    capacity := 2
+  }
+  let log (logger : String) (time : Nat) := suppressor.append (event logger (timestampAt time) logger)
+  log "a" 10
+  log "a" 19
+  log "b" 30
+  log "b" 31
+  -- Resuming at the exact boundary promotes a, even though b has a later timestamp.
+  log "a" 20
+  log "c" 21
+  log "a" 15
+  log "c" 22
+  log "a" 14
+  suppressor.close
+  let summaries := (← capture.events).filter fun e => (field? e "suppressedCount").isSome
+  expectEq (summaries.map (·.logger)) #["a", "b", "c", "a"] "summary access order"
+  expectEq (summaries.map (·.timestamp)) (#[20, 21, 22, 14].map timestampAt) "summary timestamps"
+  expectPhase summaries[0]! "resumed" "expired key retained"
+  expectPhase summaries[1]! "evicted" "least recent key evicted"
+  expectSuppressedCount summaries[3]! 2 "backdated denials in the reset window"
+  let stats ← suppressor.stats
+  expectEq stats.evictions 1 "window resets do not evict"
+  expectEq stats.summaries 4 "resumed, evicted and closed summaries"
 
 private def testConcurrentCloseAndFinalCounts : IO Unit := do
   let capture ← Capture.new
@@ -734,10 +763,11 @@ private def testQueuedSummaryHook (forwardEmpty : Bool) : IO Unit := do
 def runAll : IO Unit := do
   testValidation
   testStableKeySelection
-  testFloatKeys
+  testStructuredKeys
   testTopLevelKeyDimensions
   testWindowThresholdAndResumption
   testDeterministicLruEviction
+  testRecencyAcrossWindows
   testConcurrentCloseAndFinalCounts
   testFailedCloseResult
   testFailedQuiescenceStillCloses

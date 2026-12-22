@@ -1,3 +1,4 @@
+import CommonUtils.Collections.Lru
 import Loggers.Runtime.Appender
 
 namespace Loggers
@@ -80,10 +81,10 @@ deriving Repr, BEq, Inhabited
 private inductive CauseDiscriminator where
   | absent
   | summary (value : String)
-deriving BEq
+deriving DecidableEq
 
--- Keep float identity local to suppression. Comparing and hashing the same
--- canonical bits makes NaN reflexive and preserves equality of signed zeros.
+-- Use direct recursion for decidable structural equality. Canonical float
+-- bits make NaN reflexive and signed zeros equal.
 private inductive StableValue where
   | null
   | str (value : String)
@@ -91,9 +92,11 @@ private inductive StableValue where
   | nat (value : Nat)
   | float (bits : UInt64)
   | bool (value : Bool)
-  | arr (values : Array StableValue)
-  | obj (fields : Array (String × StableValue))
-deriving BEq, Hashable
+  | arrNil
+  | arrCons (value rest : StableValue)
+  | objNil
+  | objCons (name : String) (value rest : StableValue)
+deriving DecidableEq
 
 private def stableValue : LogValue → StableValue
   | .null => .null
@@ -103,8 +106,12 @@ private def stableValue : LogValue → StableValue
   | .float value =>
       .float (if value.isNaN then 0x7ff8000000000000 else if value == 0 then 0 else value.toBits)
   | .bool value => .bool value
-  | .arr values => .arr (values.map stableValue)
-  | .obj fields => .obj (fields.map fun entry => (entry.1, stableValue entry.2))
+  | .arr values =>
+      values.attach.foldr (init := .arrNil) fun ⟨value, _⟩ rest =>
+        .arrCons (stableValue value) rest
+  | .obj fields =>
+      fields.attach.foldr (init := .objNil) fun ⟨entry, _⟩ rest =>
+        .objCons entry.1 (stableValue entry.2) rest
 decreasing_by
   · decreasing_tactic
   · rename_i h
@@ -113,13 +120,19 @@ decreasing_by
     simp_all
     omega
 
+private local instance : DecidableEq Provenance := fun a b => by
+  cases a
+  cases b
+  simp only [Provenance.mk.injEq]
+  infer_instance
+
 private structure SuppressionKey where
   logger : String
   provenance : Provenance
   level : Level
   cause : CauseDiscriminator
   stableFields : List (String × Option StableValue)
-deriving BEq
+deriving DecidableEq
 
 private structure SummaryTemplate where
   timestamp : Std.Time.Timestamp
@@ -128,7 +141,6 @@ private structure SummaryTemplate where
   provenance : Provenance
 
 private structure Entry where
-  key : SuppressionKey
   windowStart : Std.Time.Timestamp
   admitted : Nat
   suppressed : Nat
@@ -155,7 +167,7 @@ private abbrev CloseResult := Except Internal.LifecycleFailure Unit
 
 private structure SuppressionState where
   phase : DuplicateSuppressionPhase := .open
-  entries : List Entry := []
+  table : CommonUtils.Collections.Lru SuppressionKey Entry
   inFlight : Nat := 0
   counters : SuppressionCounters := {}
   quiesceStarted : Bool := false
@@ -192,24 +204,6 @@ private def suppressionKey
   cause := causeDiscriminator event.cause
   stableFields := options.stableFields.map fun name => (name, (findField? event name).map stableValue)
 }
-
-private def takeEntry
-    (key : SuppressionKey)
-    (entries : List Entry) : Option (Entry × List Entry) :=
-  let rec visit (remaining prefixRev : List Entry) :=
-    match remaining with
-    | [] => none
-    | entry :: rest =>
-        if entry.key == key then
-          some (entry, prefixRev.reverse ++ rest)
-        else
-          visit rest (entry :: prefixRev)
-  visit entries []
-
-private def popLeastRecent (entries : List Entry) : Option (Entry × List Entry) :=
-  match entries.reverse with
-  | [] => none
-  | entry :: rest => some (entry, rest.reverse)
 
 private def windowExpired
     (entry : Entry)
@@ -249,83 +243,52 @@ private structure DeliveryPlan where
   synthetic : Array LogEvent := #[]
   original? : Option LogEvent := none
 
-private def planNewKey
-    (shared : SuppressionShared)
+private def planNewWindow
     (state : SuppressionState)
     (key : SuppressionKey)
+    (expired? : Option Entry)
     (event : LogEvent) : SuppressionState × DeliveryPlan :=
   let newEntry : Entry := {
-    key
     windowStart := event.timestamp
     admitted := 1
     suppressed := 0
     template := summaryTemplate event
   }
-  if state.entries.length < shared.options.capacity then
-    ({
-      state with
-      entries := newEntry :: state.entries
-      counters := { state.counters with admitted := state.counters.admitted + 1 }
-    }, { original? := some event })
-  else
-    match popLeastRecent state.entries with
-    | none =>
-        ({
-          state with
-          entries := [newEntry]
-          counters := { state.counters with admitted := state.counters.admitted + 1 }
-        }, { original? := some event })
-    | some (evicted, remaining) =>
-        let hasSummary := evicted.suppressed > 0
-        let synthetic :=
-          if hasSummary then
-            #[suppressionSummary evicted event.timestamp "evicted"]
-          else
-            #[]
-        ({
-          state with
-          entries := newEntry :: remaining
-          counters := {
-            state.counters with
-            admitted := state.counters.admitted + 1
-            evictions := state.counters.evictions + 1
-            summaries := state.counters.summaries + if hasSummary then 1 else 0
-          }
-        }, { synthetic, original? := some event })
+  -- Only a miss in a full table displaces the least recent key.
+  let evict := expired?.isNone && state.table.size == state.table.capacity
+  let previous? := if evict then state.table.entries.getLast?.map (·.value) else expired?
+  let synthetic := match previous? with
+    | some entry =>
+        if entry.suppressed > 0 then
+          #[suppressionSummary entry event.timestamp (if evict then "evicted" else "resumed")]
+        else #[]
+    | none => #[]
+  ({
+    state with
+    table := state.table.insert key newEntry
+    counters := {
+      state.counters with
+      admitted := state.counters.admitted + 1
+      evictions := state.counters.evictions + if evict then 1 else 0
+      summaries := state.counters.summaries + synthetic.size
+    }
+  }, { synthetic, original? := some event })
 
 private def planExistingKey
     (shared : SuppressionShared)
     (state : SuppressionState)
+    (key : SuppressionKey)
     (entry : Entry)
-    (remaining : List Entry)
     (event : LogEvent) : SuppressionState × DeliveryPlan :=
   if windowExpired entry event.timestamp shared.options.window then
-    let hasSummary := entry.suppressed > 0
-    let reset : Entry := {
-      entry with
-      windowStart := event.timestamp
-      admitted := 1
-      suppressed := 0
-      template := summaryTemplate event
-    }
-    let synthetic :=
-      if hasSummary then #[suppressionSummary entry event.timestamp "resumed"] else #[]
-    ({
-      state with
-      entries := reset :: remaining
-      counters := {
-        state.counters with
-        admitted := state.counters.admitted + 1
-        summaries := state.counters.summaries + if hasSummary then 1 else 0
-      }
-    }, { synthetic, original? := some event })
+    planNewWindow state key (some entry) event
   else if entry.admitted < shared.options.allowedPerWindow then
     let updated := {
       entry with admitted := entry.admitted + 1, template := summaryTemplate event
     }
     ({
       state with
-      entries := updated :: remaining
+      table := state.table.insert key updated
       counters := { state.counters with admitted := state.counters.admitted + 1 }
     }, { original? := some event })
   else
@@ -336,7 +299,7 @@ private def planExistingKey
     let synthetic := if firstDenial then #[suppressionStart event] else #[]
     ({
       state with
-      entries := updated :: remaining
+      table := state.table.insert key updated
       counters := {
         state.counters with
         suppressed := state.counters.suppressed + 1
@@ -350,9 +313,9 @@ private def decideEvent (shared : SuppressionShared) (event : LogEvent) : IO Del
     if state.phase != .open then
       throw <| IO.userError s!"duplicate suppressor {shared.child.name} is not open"
     let key := suppressionKey shared.options event
-    let (next, plan) := match takeEntry key state.entries with
-      | none => planNewKey shared state key event
-      | some (entry, remaining) => planExistingKey shared state entry remaining event
+    let (next, plan) := match state.table.peek? key with
+      | none => planNewWindow state key none event
+      | some entry => planExistingKey shared state key entry event
     set { next with inFlight := state.inFlight + 1 }
     pure plan
 
@@ -442,14 +405,15 @@ private def beginClose (shared : SuppressionShared) : IO Bool :=
 private def closeSummaries (shared : SuppressionShared) : IO (Array LogEvent) :=
   shared.state.atomically do
     let state ← get
-    let summaries := state.entries.reverse.foldl (init := #[]) fun summaries entry =>
+    let summaries := state.table.entries.foldr (init := #[]) fun item summaries =>
+      let entry := item.value
       if entry.suppressed > 0 then
         summaries.push (suppressionSummary entry entry.template.timestamp "closed")
       else
         summaries
     set {
       state with
-      entries := []
+      table := .empty state.table.capacity
       counters := {
         state.counters with summaries := state.counters.summaries + summaries.size
       }
@@ -545,7 +509,7 @@ def DuplicateSuppressor.stats
     let state ← get
     pure {
       phase := state.phase
-      trackedKeys := state.entries.length
+      trackedKeys := state.table.size
       admitted := state.counters.admitted
       suppressed := state.counters.suppressed
       suppressionStarts := state.counters.suppressionStarts
@@ -571,7 +535,7 @@ def DuplicateSuppressor.start
       child
       services
       releaseLinks
-      state := ← Std.Mutex.new ({} : SuppressionState)
+      state := ← Std.Mutex.new ({ table := .empty options.capacity } : SuppressionState)
       deliveriesDrained := ← IO.Promise.new
       quiesceResult := ← IO.Promise.new
       closeResult := ← IO.Promise.new

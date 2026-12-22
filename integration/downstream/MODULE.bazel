@@ -22,6 +22,14 @@ archive_override(
     ],
 )
 
+bazel_dep(name = "lean-common-utils", version = "0.1.0", repo_name = "lean_common_utils")
+archive_override(
+    module_name = "lean-common-utils",
+    integrity = "sha256-Nh+ief3YtcykINvzv3fBifQQxXNXCIyzR+IXv6gaxvM=",
+    strip_prefix = "lean-common-utils-1127e3438dcabe2920224714008a75466d5ea123",
+    urls = ["https://github.com/pb64-lean/lean-common-utils/archive/1127e3438dcabe2920224714008a75466d5ea123.tar.gz"],
+)
+
 lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",

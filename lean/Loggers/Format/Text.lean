@@ -1,7 +1,17 @@
+import CommonUtils.Codecs.Json.String
+import CommonUtils.Time.Rfc3339
 import Lean.Data.Json.Printer
 import Loggers.Core
 
 namespace Loggers
+
+-- Preserve the long escapes \u0008, \u0009 and \u000c in both layouts.
+def Internal.jsonString (value : String) : String :=
+  if value.any (fun c => c == '\x08' || c == '\t' || c == '\x0c') then
+    Lean.Json.renderString value
+  else
+    CommonUtils.Codecs.Json.String.quote value
+
 namespace Format
 
 open Std.Time
@@ -69,7 +79,11 @@ private def utcTimestampFormat : GenericFormat .any :=
 
 /-- UTC timestamp spelling used by the built-in deterministic layouts. -/
 def timestampUtc (timestamp : Timestamp) : String :=
-  timestampWithFormat timestamp utcTimestampFormat ++ "Z"
+  let nanos := timestamp.toNanosecondsSinceUnixEpoch.val
+  match CommonUtils.Time.Rfc3339.formatUtcNanos (.ofTotalNanos nanos) with
+  | some rendered => rendered
+  -- RFC 3339 limits years to four digits.
+  | none => timestampWithFormat timestamp utcTimestampFormat ++ "Z"
 
 private def spaces (count : Nat) : String :=
   String.ofList (List.replicate count ' ')
@@ -90,7 +104,7 @@ private def renderTextString (value : String) : String :=
   if !value.isEmpty && value.toList.all isBareTextChar then
     value
   else
-    Lean.Json.renderString value
+    Internal.jsonString value
 
 /-- Compact, deterministic human-readable rendering of structured data. -/
 partial def renderLogValueText : LogValue → String
@@ -104,7 +118,7 @@ partial def renderLogValueText : LogValue → String
   | .arr values =>
       "[" ++ String.intercalate "," (values.toList.map renderLogValueText) ++ "]"
   | .obj entries =>
-      let renderField field := Lean.Json.renderString field.1 ++ ":" ++ renderLogValueText field.2
+      let renderField field := Internal.jsonString field.1 ++ ":" ++ renderLogValueText field.2
       "{" ++ String.intercalate "," (entries.toList.map renderField) ++ "}"
 
 /-- Render ordered context or event fields as `key=value` pairs. -/

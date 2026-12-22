@@ -13,10 +13,9 @@ Run the test from the repository root with
 
 The script checks the module graph and runs the test against the checked-in
 lockfile. [MODULE.bazel](MODULE.bazel) pins the public archives for
-`rules_lean`, `otel-lean`, `grpc-lean` (including both bundled protobuf
-modules), `http2-lean`, and `tls13-lean`. Bazel resolves the transport pins
-because only the root module can supply overrides. The adapter itself uses
-the transport-independent logs API.
+`rules_lean`, `lean-common-utils`, `otel-lean`, `grpc-lean` (including both
+bundled protobuf modules), `http2-lean`, and `tls13-lean`. Only the root
+module can supply overrides. The adapter uses the transport-independent logs API.
 
 ## Event conversion and delivery
 

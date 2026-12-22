@@ -1,4 +1,4 @@
-import Lean.Data.Json.Printer
+import Lean.Data.Json.Basic
 import Loggers.Format.Text
 
 namespace Loggers
@@ -10,8 +10,7 @@ structure JsonOptions where
   includeSourceFile : Bool := false
 deriving Repr, BEq, Inhabited
 
-private def jsonString (value : String) : String :=
-  Lean.Json.renderString value
+open Internal (jsonString)
 
 private def jsonOption (render : α → String) : Option α → String
   | none => "null"

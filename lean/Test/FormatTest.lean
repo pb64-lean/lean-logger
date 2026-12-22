@@ -152,6 +152,13 @@ private def expectedJson : String :=
   "\"context\":{\"requestId\":\"r-1\",\"quoted\":\"a\\\"b\"}," ++
   "\"fields\":{\"outcome\":\"ok\",\"count\":2}}"
 
+private def testTimestamps : IO Unit := do
+  let atNanos (n : Int) := timestampUtc (.ofNanosecondsSinceUnixEpoch (.ofInt n))
+  expectEq (atNanos (-1)) "1969-12-31T23:59:59.999999999Z" "before the epoch"
+  expectEq (atNanos 951782400123400000) "2000-02-29T00:00:00.123400000Z" "leap day"
+  expectEq (atNanos (-62167219201000000000)) "-0001-12-31T23:59:59.000000000Z" "negative year"
+  expectEq (atNanos 253402300800000000000) "10000-01-01T00:00:00.000000000Z" "extended year"
+
 private def testText : IO Unit := do
   expectEq (compactText event)
     ("1970-01-01T00:00:00.000000000Z INFO  App.Service " ++
@@ -161,6 +168,12 @@ private def testText : IO Unit := do
   expectEq (compactTextLine event) (compactText event ++ "\n") "compact text line"
   expectEq (renderLogValueText (.str "two words")) "\"two words\"" "quoted text value"
   expectEq (renderLogValueText (.arr #[.nat 1, .bool true])) "[1,true]" "text array"
+
+private def testQuoting : IO Unit := do
+  let value : LogValue := .obj #[("a\x08", .str "b\x0c c"), ("\\t", .str "λ <&> \\b\\f")]
+  let expected := "{\"a\\u0008\":\"b\\u000c c\",\"\\\\t\":\"λ <&> \\\\b\\\\f\"}"
+  expectEq (renderLogValueText value) expected "quoted text keys and values"
+  expectEq (renderLogValueJson value) expected "JSON controls and literal backslashes"
 
 private def expectFloatRoundTrip (value : Float) : IO Unit := do
   let text := renderLogValueJson (.float value)
@@ -224,6 +237,8 @@ private def testCompiledPatterns : IO Unit := do
   expectEq (literalLayout event) "literal %" "inferred literal pattern"
   let utcLayout : Layout := pattern% "%d{uuuu-MM-dd'T'HH:mm:ssX}"
   expectEq (utcLayout event) "1970-01-01T00:00:00Z" "UTC date pattern"
+  let padded : Layout := pattern% "%005.003logger|%d"
+  expectEq (padded event) "  ice|1970-01-01T00:00:00.000000000" "leading zeros and default date"
   let monday := date("1970-01-05").toTimestampWithZone Std.Time.TimeZone.UTC
   let calendarLayout : Layout := pattern% "%d{Q q MMM LLL EEE eee ccc W F b B VV v}"
   expectEq (calendarLayout { event with timestamp := monday })
@@ -259,6 +274,8 @@ private def testPatternDiagnostics : IO Unit := do
     "unterminated argument to %field" "unterminated field key"
   expectPatternError (Pattern.compile "%-.3level") 0
     "left alignment requires a minimum width" "invalid alignment"
+  expectPatternError (Pattern.compile "x%.１msg") 1
+    "a maximum width requires decimal digits" "non-ASCII width"
   expectPatternError (Pattern.compile "%4097msg") 0
     "minimum width exceeds the limit of 4096" "bounded minimum width"
   expectPatternError (Pattern.compile "%.4097msg") 0
@@ -292,7 +309,9 @@ private def testPatternDiagnostics : IO Unit := do
 def runAll : IO Unit := do
   expectEq contextSchema 11 "ordinary contextSchema identifier"
   expectEq fieldSchema 13 "ordinary fieldSchema identifier"
+  testTimestamps
   testText
+  testQuoting
   testJson
   testCompiledPatterns
   testPatternDiagnostics

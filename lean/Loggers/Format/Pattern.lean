@@ -1,3 +1,4 @@
+import CommonUtils.Digits.Core
 import Lean.Elab.Term
 import Loggers.Format.Text
 
@@ -84,8 +85,7 @@ private def maximumWidth : Nat :=
 private def error (offset : Nat) (message : String) : Except PatternError α :=
   .error { offset, message }
 
-private def parseNat (digits : List Char) : Nat :=
-  (String.ofList digits).toNat?.getD 0
+open CommonUtils.Digits (isAsciiDigit natOfDigitsFull)
 
 private def parseWidth
     (remaining : List Char)
@@ -95,17 +95,16 @@ private def parseWidth
     match remaining with
     | '-' :: rest => (true, rest, offset + 1)
     | _ => (false, remaining, offset)
-  let (minimumDigits, remaining) := remaining.span Char.isDigit
-  let minimum? := if minimumDigits.isEmpty then none else some (parseNat minimumDigits)
+  let (minimumDigits, remaining) := remaining.span isAsciiDigit
+  let minimum? := natOfDigitsFull minimumDigits
   let offset := offset + minimumDigits.length
   let (maximum?, remaining, offset) ←
     match remaining with
     | '.' :: rest =>
-        let (maximumDigits, rest) := rest.span Char.isDigit
-        if maximumDigits.isEmpty then
-          error conversionOffset "a maximum width requires decimal digits"
-        else
-          pure (some (parseNat maximumDigits), rest, offset + maximumDigits.length + 1)
+        let (maximumDigits, rest) := rest.span isAsciiDigit
+        match natOfDigitsFull maximumDigits with
+        | none => error conversionOffset "a maximum width requires decimal digits"
+        | some maximum => pure (some maximum, rest, offset + maximumDigits.length + 1)
     | _ => pure (none, remaining, offset)
   if leftAlign && minimum?.isNone then
     error conversionOffset "left alignment requires a minimum width"
