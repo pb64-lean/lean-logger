@@ -84,7 +84,7 @@ archive_override(
     ],
 )
 
-lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean", dev_dependency = True)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
@@ -96,4 +96,7 @@ lean.nix_toolchain(
     ],
 )
 use_repo(lean, "lean4_toolchain")
-register_toolchains("@lean4_toolchain//:all")
+register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+tests = use_extension("@lean-logger//lean/Test:errata.bzl", "test_deps", dev_dependency = True)
+use_repo(tests, "errata")

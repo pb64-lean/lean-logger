@@ -13,6 +13,31 @@ lean_test(
 )
 
 lean_test(
+    name = "correlation_test",
+    size = "small",
+    srcs = ["CorrelationTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Loggers:core",
+        "//lean/Loggers:format",
+        "//lean/Loggers:testkit",
+        "@errata//:errata",
+    ],
+)
+
+lean_test(
+    name = "chunking_test",
+    size = "small",
+    srcs = ["ChunkingTest.lean"],
+    strip_module_prefix = "lean",
+    deps = [
+        "//lean/Loggers:core",
+        "//lean/Loggers:format",
+        "@errata//:errata",
+    ],
+)
+
+lean_test(
     name = "format_test",
     size = "small",
     srcs = ["FormatTest.lean"],

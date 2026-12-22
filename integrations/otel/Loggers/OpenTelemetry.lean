@@ -38,35 +38,56 @@ end
 private def severity : Level → Logs.SeverityNumber
   | .trace => .trace | .debug => .debug | .info => .info | .warn => .warn | .error => .error
 
-private partial def causeValue (cause : Cause) : AttributeValue :=
-  .kvlist (#[.string "summary" cause.summary] ++
-    (cause.detail.map (fun detail => #[⟨"detail", value detail⟩])).getD #[] ++
-    (cause.inner.map (fun inner => #[⟨"inner", causeValue inner⟩])).getD #[])
+private def promotionKeys (keys : List String) : List String :=
+  let reserved := ["code.namespace", "code.function.name", "trace_id", "span_id", "trace_flags"]
+  keys.eraseDups.filter fun key => isValidStructuredKey key && !reserved.contains key
 
-/-- Convert a strict event with explicit trace context and omit physical source
-paths. Use OTLP's unset timestamp for instants outside the unsigned range. -/
-def event (entry : LogEvent) (context : Context := {}) : Logs.Event :=
+-- Select only explicit, flat context values. In a hand-built event the last
+-- binding wins, even if that value is ineligible for promotion.
+private def promoted (context : List (String × LogValue)) (keys : List String) : Array Attribute :=
+  if keys.isEmpty then #[] else
+    let latest := context.reverse
+    (keys.filterMap fun key => do
+      let val ← latest.lookup key
+      match val with
+      | .str _ | .bool _ | .nat _ | .int _ => some ⟨key, value val⟩
+      | .float f => if f.isFinite then some ⟨key, .double f⟩ else none
+      | .null | .arr _ | .obj _ => none).toArray
+
+private def convert (entry : LogEvent) (contextOf : LogEvent → Context)
+    (keys : List String) : Logs.Event :=
   let nanoseconds := entry.timestamp.toNanosecondsSinceUnixEpoch.val
-  context.correlate {
+  let record : Logs.Event := {
     timeUnixNano := if 0 ≤ nanoseconds && nanoseconds < 2^64 then nanoseconds.toNat.toUInt64 else 0
     severityNumber := severity entry.level
     severityText := entry.level.toUpperString
     scope := { name := entry.logger }
-    body := some (.string entry.message)
+    body := some (.string (Format.json entry))
     attributes := #[
       .string "code.namespace" entry.provenance.module.toString,
-      .string "code.function.name" entry.provenance.declaration.toString,
-      .kvlist "log.context" (bindings entry.context.toArray),
-      .kvlist "log.fields" (bindings entry.fields.toArray)
-    ] ++ (entry.cause.map (fun cause => #[⟨"exception", causeValue cause⟩])).getD #[]
+      .string "code.function.name" entry.provenance.declaration.toString
+    ] ++ promoted entry.context keys
   }
+  match entry.correlation? with
+  | none => (contextOf entry).correlate record
+  | some c => { record with traceId := c.traceId, spanId := c.spanId, flags := c.traceFlags.toUInt32 }
+
+/-- Keep the complete structured event in the JSON body. Only named scalar
+context bindings may join the source attributes. Captured correlation takes
+precedence over a supplied fallback context. -/
+def event (entry : LogEvent) (context : Context := {})
+    (promoteAttributes : List String := []) : Logs.Event :=
+  convert entry (fun _ => context) (promotionKeys promoteAttributes)
 
 /-- The appender borrows the destination. Closing it flushes without closing the
-shared OTel provider or channel. Emit failures are isolated and flush errors propagate. -/
+shared OTel provider or channel. Emit failures are isolated and flush errors propagate.
+`contextOf` runs only for uncorrelated events. Promote only application-controlled keys. -/
 def appender (destination : Logs.Logger) (contextOf : LogEvent → Context := fun _ => {})
-    (flush : IO Unit := pure ()) : Runtime.AppenderSpec :=
+    (flush : IO Unit := pure ()) (promoteAttributes : List String := []) : Runtime.AppenderSpec :=
+  let keys := promotionKeys promoteAttributes
+  let logger := destination.failureIsolated
   Runtime.AppenderSpec.custom "opentelemetry" fun _ => pure {
-    append := fun entry => destination.failureIsolated.emit (event entry (contextOf entry))
+    append := fun entry => logger.emit (convert entry contextOf keys)
     flush
   }
 

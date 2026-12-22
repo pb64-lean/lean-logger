@@ -140,6 +140,7 @@ private def event : LogEvent :=
         inner := some { summary := "root" } })
     [("requestId", .str "r-1"), ("quoted", .str "a\"b")]
     [("outcome", .str "ok"), ("count", .nat 2)]
+    none
 
 private def expectedJson : String :=
   "{\"timestamp\":\"1970-01-01T00:00:00.000000000Z\"," ++

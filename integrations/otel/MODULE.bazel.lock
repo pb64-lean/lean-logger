@@ -1178,7 +1178,7 @@
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
         "bzlTransitiveDigest": "UOokcPcOR4nfwpBM/tgP6D/I9RcBhRmM+LdfIBiEKb4=",
-        "usagesDigest": "c0KkE1io/BuMcRn2m/i1qO2PfQDWI4kdPH28NHpNe+c=",
+        "usagesDigest": "TDKUj/Xv/VS8gMtuM2U6hHcQgzeI/FNpLXGfZtYvmCk=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},

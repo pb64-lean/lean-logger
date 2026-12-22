@@ -107,11 +107,35 @@ between dynamic sets.
 make task propagation explicit. A raw task or deferred callback has no ambient
 inheritance guarantee.
 
+## Trace correlation
+
+`Correlation.mk? traceId spanId (traceFlags := 1)` accepts a 16-byte trace ID,
+an 8-byte span ID and a `UInt8` flags byte. Each ID must contain at least one
+nonzero byte. `Correlation.fromHex?` accepts exactly 32, 16 and 2 hexadecimal
+digits in either case. The flags default to `"01"`. Both constructors return
+`Option Correlation`. The accessors `traceIdHex`, `spanIdHex` and `traceFlagsHex`
+use lowercase and preserve leading zeros.
+
+```lean
+def handle (c : Correlation) : Logger [] Unit :=
+  withCorrelation c do
+    log! .info "processing request"
+```
+
+`currentCorrelation?` reads the innermost binding. Each accepted event captures
+it in `LogEvent.correlation?`, which defaults to `none`. Scopes restore the
+previous value on return or exception. Snapshots and logger tasks retain the
+binding. Changing or clearing diagnostic context leaves it intact. Context
+and event fields named `trace_id` or `span_id` have no effect on correlation.
+Positional calls to `LogEvent.mk` now take a final `Option Correlation`.
+
 ## Formatting
 
 `compactText`, `compactTextLine`, `json`, `jsonLine`, and `jsonBytes` are stable
 built-in layouts and encoders. JSON uses a fixed top-level property order,
 strict escaping, UTC timestamps, and distinct `context` and `fields` objects.
+Correlated events append `trace_id`, `span_id` and `trace_flags` as lowercase
+hex strings after `fields`. Uncorrelated events keep their exact JSON bytes.
 Finite floats use enough significant decimal digits to round-trip to binary64.
 Negative zero encodes as `-0.0`. Non-finite floating-point values encode as `null`.
 
@@ -135,6 +159,25 @@ def layout : Layout :=
 
 `Pattern.compile` provides the corresponding validated boundary for patterns
 that genuinely arrive at runtime.
+
+## UTF-8 payloads
+
+`Chunking.split? payloadId payloadKind data (maxChunkBytes := 512 * 1024)`
+returns an ordered `Option (Array Chunking.Part)`. Supply the ID and kind for
+the whole payload. The split takes the longest prefix that fits at each step.
+An empty or fitting input produces one part. A zero limit or any scalar that
+cannot fit yields `none` for the whole operation.
+
+Use `toLogValue part` to get an object with `payload_id`, `payload_kind`,
+zero-based `part_index`, `part_count`, the original UTF-8 size `payload_bytes`,
+and `data`. Concatenate the decoded `data` strings in index order. The limit
+applies to each part's data before escaping and envelope overhead. For an
+encoded body, pass the encoded string and allow space for the surrounding
+record. Chunking is an explicit operation. Appenders do not split events.
+
+`Chunking.split?_spec` proves exact reassembly and the byte bound.
+`Chunking.split?_isSome` proves that a limit of at least four bytes works
+for every input.
 
 ## Runtime and lifecycle
 
@@ -308,7 +351,8 @@ suppressor reports summary write failures as append diagnostics, increments
 ## Optional OpenTelemetry integration
 
 The [OpenTelemetry adapter](integrations/otel/README.md) converts strict events
-to OpenTelemetry log records and can attach an explicit trace context per event.
+to JSON log bodies with native trace fields. Its `promoteAttributes` list
+selects trusted scalar context values for top-level log attributes.
 It lives in a separate Bazel module so the root library and Lake project stay
 independent of OpenTelemetry and its transports.
 

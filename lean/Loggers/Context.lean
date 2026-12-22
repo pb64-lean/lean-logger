@@ -222,6 +222,7 @@ structure LogCtx (m : Type → Type) (row : ContextRow) where
   private pending : List PendingValue
   private dynamic : List (String × LogValue)
   private core : CoreCtx m
+  private correlation? : Option Correlation := none
 
 private def LogCtx.root (core : CoreCtx m) : LogCtx m [] :=
   { env := .unit, pending := [], dynamic := [], core }
@@ -242,10 +243,9 @@ private def extendCtx
     (value : valueType)
     [ToLogValue valueType]
     (ctx : LogCtx m row) : LogCtx m ((key, valueType) :: row) :=
-  { env := (value, ctx.env)
-    pending := (key, Thunk.mk fun _ => toLogValue value) :: ctx.pending
-    dynamic := ctx.dynamic
-    core := ctx.core }
+  { ctx with
+    env := (value, ctx.env)
+    pending := (key, Thunk.mk fun _ => toLogValue value) :: ctx.pending }
 
 /-- Run an action under a fresh typed contextual binding. -/
 def pushNew [Monad m]
@@ -289,10 +289,10 @@ private def eraseEnv (key : String) : (row : Row) → Env row → Env (Row.erase
       · exact (value, eraseEnv key rest env)
 
 private def hideCtx (key : String) (ctx : LogCtx m row) : LogCtx m (Row.eraseKey row key) :=
-  { env := eraseEnv key row ctx.env
+  { ctx with
+    env := eraseEnv key row ctx.env
     pending := ctx.pending.filter fun item => item.1 != key
-    dynamic := ctx.dynamic.filter fun item => item.1 != key
-    core := ctx.core }
+    dynamic := ctx.dynamic.filter fun item => item.1 != key }
 
 /-- Hide every typed and runtime binding with `key` for one scope. -/
 def hideMDC [Monad m]
@@ -301,7 +301,7 @@ def hideMDC [Monad m]
   ReaderT.adapt (hideCtx key) action
 
 private def clearCtx (ctx : LogCtx m row) : LogCtx m [] :=
-  { env := .unit, pending := [], dynamic := [], core := ctx.core }
+  { ctx with env := .unit, pending := [], dynamic := [] }
 
 /-- Run an action with no contextual bindings. -/
 def clearMDC [Monad m] (action : LoggerT [] m α) : LoggerT row m α :=
@@ -342,6 +342,14 @@ def withLogger [Monad m]
     (name : String)
     (action : LoggerT row m α) : LoggerT row m α :=
   ReaderT.adapt (withLoggerCtx name) action
+
+/-- Bind correlation for one scope, independently of logger and contextual bindings. -/
+def withCorrelation [Monad m] (c : Correlation) (act : LoggerT row m α) : LoggerT row m α :=
+  ReaderT.adapt (fun ctx => { ctx with correlation? := some c }) act
+
+/-- Read the innermost correlation, if any. -/
+def currentCorrelation? [Monad m] : LoggerT row m (Option Correlation) :=
+  fun ctx => pure ctx.correlation?
 
 /-- An immutable point-in-time context capture. -/
 structure Snapshot (m : Type → Type) (row : ContextRow) where
@@ -388,6 +396,7 @@ def logEventNamedM [Monad m]
         cause
         context := materializeCanonical ctx.pending ctx.dynamic
         fields := eventFields.materialize
+        correlation? := ctx.correlation?
       }
 
 /-- Build and emit one event after its level gate accepts it. -/

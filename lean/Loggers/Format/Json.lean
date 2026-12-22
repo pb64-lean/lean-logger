@@ -79,6 +79,13 @@ private def renderJsonProvenance (options : JsonOptions) (site : Provenance) : S
   let column := ",\"column\":" ++ jsonOption toString site.column?
   "{" ++ declaration ++ "," ++ moduleName ++ file ++ line ++ column ++ "}"
 
+private def renderJsonCorrelation : Option Correlation → String
+  | none => ""
+  | some c =>
+      ",\"trace_id\":" ++ jsonString c.traceIdHex ++
+      ",\"span_id\":" ++ jsonString c.spanIdHex ++
+      ",\"trace_flags\":" ++ jsonString c.traceFlagsHex
+
 /-- Render an event as one compact JSON object with a fixed top-level field order. -/
 def renderJson (options : JsonOptions := {}) : Layout := fun event =>
   "{" ++
@@ -90,6 +97,7 @@ def renderJson (options : JsonOptions := {}) : Layout := fun event =>
     "\"cause\":" ++ jsonOption renderJsonCause event.cause ++ "," ++
     "\"context\":" ++ renderJsonBindings event.context ++ "," ++
     "\"fields\":" ++ renderJsonBindings event.fields ++
+    renderJsonCorrelation event.correlation? ++
   "}"
 
 /-- Compact JSON without a trailing line feed. -/

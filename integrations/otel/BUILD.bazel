@@ -15,5 +15,19 @@ lean_test(
     name = "otel_test",
     size = "small",
     srcs = ["Test.lean"],
-    deps = [":otel"],
+    deps = [
+        ":otel",
+        "@errata//:errata",
+    ],
+)
+
+lean_test(
+    name = "otel_wire_test",
+    size = "small",
+    srcs = ["WireTest.lean"],
+    deps = [
+        ":otel",
+        "@errata//:errata",
+        "@otel-lean//lean/OpenTelemetry/Export/Otlp:logs",
+    ],
 )

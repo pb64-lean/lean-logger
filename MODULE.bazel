@@ -43,3 +43,6 @@ lean.nix_toolchain(
 use_repo(lean, "lean4_toolchain")
 
 register_toolchains("@lean4_toolchain//:all", dev_dependency = True)
+
+tests = use_extension("//lean/Test:errata.bzl", "test_deps", dev_dependency = True)
+use_repo(tests, "errata")

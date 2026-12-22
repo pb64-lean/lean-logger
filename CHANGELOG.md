@@ -31,6 +31,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Dependency-mode integration coverage for the public Bazel module surface.
 - An optional OpenTelemetry appender with explicit trace correlation and a
   standalone Bazel integration test in CI.
+- Validated trace and span correlation with scoped capture, immutable task
+  propagation and optional lowercase hex fields in JSON.
+- Byte-bounded UTF-8 payload parts with structured metadata and proofs of
+  reassembly and size bounds.
 
 ### Changed
 
@@ -41,6 +45,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   calendar boundaries.
 - Refreshed the OpenTelemetry, gRPC, HTTP/2 and TLS archive pins in the
   optional integration.
+- The OpenTelemetry adapter sends the full event as JSON in the body and
+  promotes only selected scalar context bindings. Captured correlation sets
+  the native trace fields ahead of any fallback context. Downstream builds
+  select their own Lean toolchain.
 
 ### Fixed
 
